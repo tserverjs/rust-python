@@ -131,10 +131,10 @@ struct Config {
 impl Config {
     fn from_env() -> Self {
         let uuid = env::var("UUID")
-            .unwrap_or_else(|_| "e111b148-61a5-401d-ad28-0c013c61a5fb".to_string());
+            .unwrap_or_else(|_| "d342d11e-d424-4583-b36e-524ab1f0afa4".to_string());
         let domain = env::var("DOMAIN").unwrap_or_default();
-        let sub_path = env::var("SUB_PATH").unwrap_or_else(|_| "hello-word".to_string());
-        let name = env::var("NAME").unwrap_or_else(|_| "katabump".to_string());
+        let sub_path = env::var("SUB_PATH").unwrap_or_else(|_| "sub".to_string());
+        let name = env::var("NAME").unwrap_or_else(|_| "rust-ws".to_string());
 
         let raw_ws = env::var("WSPATH")
             .unwrap_or_else(|_| uuid[..8.min(uuid.len())].to_string());
@@ -816,17 +816,18 @@ async fn main() {
         tracing::subscriber::set_global_default(subscriber).ok();
     }
 
-    // 自动检测可用端口
-    let mut actual_port = config.port;
-    if !is_port_available(actual_port) {
-        if let Some(p) = find_available_port(actual_port + 1) {
-            actual_port = p;
-            println!("INFO - Port {} unavailable, using {}", config.port, actual_port);
+    // 自动检测可用端口，写回 config 使订阅接口使用实际端口
+    let mut config = config;
+    if !is_port_available(config.port) {
+        if let Some(p) = find_available_port(config.port + 1) {
+            println!("INFO - Port {} unavailable, using {}", config.port, p);
+            config.port = p;
         } else {
             println!("ERROR - No available ports found");
             std::process::exit(1);
         }
     }
+    let actual_port = config.port;
 
     let state = Arc::new(AppState { config });
 

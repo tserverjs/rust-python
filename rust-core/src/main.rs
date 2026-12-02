@@ -1,160 +1,56 @@
 use std::{
     env,
-    net::{IpAddr, TcpListener},
-    sync::{Arc, OnceLock},
-    time::Duration,
-};
-use axum::{
-    extract::{ws::Message, ws::WebSocket, State, WebSocketUpgrade},
+    net::{IpAddr, TcpListenesKˆŞ[˜ÎĞ\˜ËÛ˜ÙSØÚßKˆ[YN‘\˜][Û‹ŸNÂ\ÙH^[N°¢W‡G&7C£­İÌèé5•ÍÍ…e, ws::WebSocket, State, WebSocketUpgrade},
     http::Uri,
-    response::{Html, IntoResponse, Response},
-    routing::get,
-    Router,
-};
-use base64::{engine::general_purpose::STANDARD as BASE64, Engine};
-use futures::{sink::SinkExt, stream::StreamExt};
+    response::Ò[[Fõ&W7öç6RÂ&W7öÍ•ô°(€€€É½ÕÑ¥¹œèé•Ğ°(€€€I½ÕÑ•È°)ôì)ÕÍ”‰…Í”ØĞèéí•¹¥¹”èé•¹•É…±}ÁÕÉÁ½Í”èéMQ9I…Ì	MØĞ°¹¥¹•ôì%se futures::{sink::SinkExt, stream::StreamExt};
 use reqwest;
 use serde_json::Value;
 use sha2::{Digest, Sha224};
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     net::TcpStream,
-    time::timeout,
-};
-use tracing::Level;
-use tracing_subscriber::{FmtSubscriber, filter::LevelFilter};
-
-// ==================== ä¼ªè£…é¡µé¢ ====================
-
-const FAKE_HTML: &str = r#"<!DOCTYPE html>
-<html lang="zh-CN">
-<head>
-    <meta charset="UTF-8">
-    <meta name="viewport" content="width=device-width, initial-scale=1.0">
-    <title>Alex's Tech Blog - è®°å½•æŠ€æœ¯ä¸ç”Ÿæ´»</title>
-    <style>
-        * { margin: 0; padding: 0; box-sizing: border-box; }
-        body { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif; background: #f5f5f5; color: #333; line-height: 1.6; }
-        header { background: linear-gradient(135deg, #667eea 0%, #764ba2 100%); color: white; padding: 2rem 0; text-align: center; box-shadow: 0 2px 10px rgba(0,0,0,0.1); }
-        header h1 { font-size: 2rem; margin-bottom: 0.5rem; }
-        header p { opacity: 0.9; font-size: 1.1rem; }
-        nav { background: white; box-shadow: 0 2px 5px rgba(0,0,0,0.05); position: sticky; top: 0; z-index: 100; }
-        nav ul { list-style: none; display: flex; justify-content: center; flex-wrap: wrap; max-width: 800px; margin: 0 auto; }
+    time:9[Y[İ]Ó°•Í”ÑÉ…¥¹::Level;
+use tracing_subscriber::{FmtSu`ØÜšX™\‹š[\“]™[š[\ŸNÂ‚‹ËÈOOOOOOOOOOOOOOOOOOOH9/*º(ázhmzghˆOOOOOOOOOOOOOOOOOOOB‚˜ÛÛœİRÑWÒSˆ	œİˆHˆÈQĞÕTH[‚[[™ÏHšPÓˆ‚XY‚ˆY]HÚ\œÙ]H•U‹N‚ˆY]H˜[YOHf–Ww÷'B"6öçFVçCÒ'v–GFƒÖFWf–6R×v–GF‚Â–æ—F–Â×66ÆSÓã#à¢ÇF—FÆSäÆW‚w2FV6‚&Æô€´ƒ¢ºÃ–öWš*šr¿’â;RšÒìğ½Ñ¥Ñ±”ø(€€€€ñÍÑå±”ø(€€€€€€€€¨ìµ…É¥¸è€ÀìÁ…‘‘¥¹: 0; box-sizinNˆ›Ü™\‹X›ŞÈBˆ›ÙHÈ›ÛBÖfÖ–Ç“¢ÖÆR×7—7FVÒÂ&Æ–æ´Ö57—7FVÔföĞ°€‰M•½”U$ˆ°I½‰½Ñ¼°€‰!•±Ù•Ñ¥„9•Õ”ˆ°É¥…°°Í…³-serif; back\›İ[™ˆÙYYNÈÛÛÜˆÌÌÌÎÈ[™KZZYÚˆKÈBˆXY\ˆÈ˜XÚÙÜ›İ[™ˆ[™X\‹YÜ˜YY[
+LÍYYËÍÙYXH	KÍÍ˜LˆL	JNÈÛÛÜˆÚ]NÈY[“¢'&VÒ²FW‡BÖÆ–vã¢6VÑ•Èì‰½àµÍ¡…‘½Üè€À€ÉÁà€ÄÁÁàÉ‰„ À°À°À°À¸Ä¤ìô(€€€€€€€¡•…‘•È Äì™½¹ĞµÍ¥é”è€ÉÉ•´ìµ…É¥¸µ‰½ÑÑ½´è€À¸ÕÉ•´ìô(€€€€€€€¡•…‘•ÈÀì½Á…¥Ñäè€À¸äì™½¹ĞµÍ¥é”è€Ä¸ÅÉ•´ìô(€€€€€€€¹…Øì‰…­round: white; box-shadow: 0 2px 5px rgba(0,0,0,0.05); position: sticky; top: 0; z-index: 100; }
+        nav ul { list-style: none; display: flex; justify-com[C¢6VÑ•Èì™±•àµİÉ…ÀèİÉ…Àìµ…àµİ¥‘Ñ è€àÀÁÁàìµ…Éin: 0 auto; }
         nav li { margin: 0; }
         nav a { display: block; padding: 1rem 1.5rem; text-decoration: none; color: #555; font-weight: 500; transition: color 0.3s; }
         nav a:hover { color: #667eea; }
-        .container { max-width: 800px; margin: 2rem auto; padding: 0 1rem; }
-        .post { background: white; border-radius: 12px; padding: 2rem; margin-bottom: 2rem; box-shadow: 0 2px 15px rgba(0,0,0,0.05); transition: transform 0.2s; }
-        .post:hover { transform: translateY(-3px); box-shadow: 0 5px 25px rgba(0,0,0,0.1); }
-        .post h2 { color: #333; margin-bottom: 0.5rem; font-size: 1.5rem; }
-        .meta { color: #999; font-size: 0.9rem; margin-bottom: 1rem; }
-        .post p { color: #555; margin-bottom: 1rem; }
-        .tag { display: inline-block; background: #f0f0f0; color: #666; padding: 0.2rem 0.8rem; border-radius: 20px; font-size: 0.85rem; margin-right: 0.5rem; }
-        footer { text-align: center; padding: 2rem; color: #999; font-size: 0.9rem; margin-top: 3rem; border-top: 1px solid #eee; }
-        @media (max-width: 600px) { header h1 { font-size: 1.5rem; } .post { padding: 1.5rem; } }
-    </style>
-</head>
-<body>
-    <header>
-        <h1>Alex's Tech Blog</h1>
-        <p>åˆ†äº«ç¼–ç¨‹ã€å¼€æºä¸æ•°ç ç”Ÿæ´»</p>
+        .container { max-width: 800px; marZ[ˆœ™[H]]ÎÈY[™Îˆ\™[NÈBˆ÷7B²&6¶w&÷VæC¢v†—FS²&÷&FW"×&F—W3¢'ƒ²FF–æs¢	•´ìµ…É¥¸µ‰½ÑÑ½´è€Âem; box-shadow: 0 2px 15px rgba(0,0,0,0.05); transition: transform 0.2s; }
+        .post:hover { tralÙ›Ü›Nˆ˜[œÛ]VJLÜ
+NÈ›Ş\ÚYİÎˆ\\–&ƒÃÃÃã“²Ğ¢ç÷7Bƒ"²6öÆ÷#¢3333²Ö&v–âÖ&÷GFöÓ¢ãW&VÓ²föçB×6—¦S¢ãW&VÓ²Ğ¢æÖWF²6öÆ÷#¢3“““²föçB×6—¦S¢ã—&VÓ²Ö&v–âÖ&÷GFöÓ¢&VÓ²Ğ¢ç÷7B²6öÆ÷#¢3SSS²Ö&v–âÖ&÷GFöÓ¢&VÓ²Ğ¢çFr²F—7Æ“¢–æÆ–æRÖ&Æö6³²&6µÉ½Õ¹è€˜Á˜Á˜Àì½±½Èè€ŒØØØìÁ…‘‘¥¹: 0.2rem 0.8rem; border-radius: 20px; font-size: 0.85rem; margin-right: 0.5rem; }
+        footer { text-ali[ˆÙ[\ÈY[“¢'&VÓ²6öÆ÷#¢3“““²föçB×6—¦S¢ã—&VÓ²Ö&v–â×F÷¢7&VÓ²&÷&FW"×F÷¢‚6öÆ–B6VVS²Ğ¢ÖVF–†Ö‚×v–GFƒ¢c‚’²†VFW"ƒ²föĞµÍ¥é”è€Ä¸ÕÉ•´ìô€¹Á½ÍĞìÁ…‘‘¥¹œè€Ä¸ÕÉ•´ìôô(€€€€ğ½ÍÑå±”ø(ğ½¡•…ø(ñ‰½‘äø(€€€€ñ¡•…‘•Èø(€€€€€€€€ñ Äù±•àÌQ• 	±½</h1>
+        <p>åˆ†äº«ï%ºˆ¾8[Èk©Kˆîi[‚”Ÿæ´»</p>
     </header>
     <nav>
         <ul>
             <li><a href="/">é¦–é¡µ</a></li>
-            <li><a href="/">æ–‡ç« </a></li>
-            <li><a href="/">é¡¹ç›®</a></li>
-            <li><a href="/">å…³äº</a></li>
-        </ul>
-    </nav>
-    <div class="container">
-        <article class="post">
-            <h2>ä½¿ç”¨ Python æ„å»ºé«˜æ€§èƒ½å¼‚æ­¥æœåŠ¡</h2>
-            <div class="meta">2026-08-10 Â· é˜…è¯» 2,341 Â· Python</div>
-            <p>åœ¨ç°ä»£ Web å¼€å‘ä¸­ï¼Œå¼‚æ­¥ç¼–ç¨‹å·²ç»æˆä¸ºæå‡å¹¶å‘èƒ½åŠ›çš„å…³é”®æŠ€æœ¯ã€‚æœ¬æ–‡å°†æ·±å…¥æ¢è®¨ asyncio ä¸ aiohttp çš„æœ€ä½³å®è·µ...</p>
-            <span class="tag">Python</span>
-            <span class="tag">Async</span>
-            <span class="tag">Backend</span>
+            <li><a href="/">æ–‡êèØOÛO‚ˆOH™YH‹ÈºhnyæëØOÛO‚ˆOH™YH‹È¹alù.£ØOÛO‚ˆİ[‚ˆÛ˜]‚ˆ]ˆÛ\ÜÏH˜ÛÛZ[™\ˆ‚ˆ\XÛHÛ\ÜÏHœÜİ‚ˆ¹/oùJ‚—F†öâièN[»®š¹h
+~ˆ;Ş[È.jÚ^iÈŞXªÂöƒ#à¢ÆF—b6Æ73Ò&ÖWF#ã##bÓ‚Ó+r™ˆ^Šû²"Ã3C+r—F†öãÂöF—cà¢ÇîR£°ä»£ Web å¼€å‘ä¸­ï¼Œå¼‚æ­¥ç¼–ç¨‹å·²ç»æˆä¸ºæå‡å¹¶å‘èƒ½åŠ›çš„å…³é”®æŠ€æœ¯ã€‚æœ¬æ–‡å°†æ·±å…¥æ¢è®¨ asyncio ä¸ aiohttp çš„æœ€ä½³å®º-íK‹‹Ü‚ˆÜ[ˆÛ\ÜÏHFr#å—F†öãÂ÷7ãà¢Ç7â6Æ73Ò'FˆùÍå¹Œğ½ÍÁ…¸ø(€€€€€€€€€€€€ñÍÁ…¸±…ÍÌô„ag">Backend</span>
         </article>
-        <article class="post">
-            <h2>æˆ‘çš„ Homelab æ­å»ºæ—¥è®°ï¼šä» 0 åˆ° All-in-One</h2>
-            <div class="meta">2026-07-28 Â· é˜…è¯» 4,128 Â· æ•°ç </div>
-            <p>æœ€è¿‘æŠŠå®¶é‡Œé—²ç½®çš„ NUC æ”¹é€ æˆäº† All-in-One æœåŠ¡å™¨ï¼Œè·‘äº† Dockerã€NASã€æ™ºèƒ½å®¶å±…ä¸­æ¢...</p>
-            <span class="tag">Homelab</span>
-            <span class="tag">Docker</span>
-            <span class="tag">NAS</span>
-        </article>
-        <article class="post">
-            <h2>Git å·¥ä½œæµè¿›é˜¶ï¼šRebase è¿˜æ˜¯ Mergeï¼Ÿ</h2>
+        <article class= Üİ‚ˆ¹¢$yæ¡ÛY[Xˆ9¤+ynî¹¥éz+¬;ï&¹.ãˆ9b,[Z[‹SÛ™OÚ‚ˆ]ˆÛ\ÜÏH›Y]HŒŒ‹LËL0­È:f!z+îÈL0­È9¥l:ÂöF—cà¢ÇîiÈ‹ùh¨®Zën˜xÎ™{.{Úîy¨BåT2iK¦ƒš"C’ê±°µ¥¸µ=¹”ƒ˜åŠ¡å™¨ï¼Œè·‘äº† Dockerã€NASã€æ™ºèƒ½å®¶å±…ä¸­æ¢...</p>
+            <span class="taH’ÛY[XÜÜ[‚ˆÜ[ˆÛ\ÜÏHR#äFö6¶W#Â÷7ãà¢Ç7â6Æ73Ò'Fr#ää3Â÷7ãà¢Âö'F–6ÆSà¢Æ'F–6ÆR6Æ73Ò½ÍĞˆø(€€€€€€€€€€€€ñ Èù¥Ğƒ–Ş—’ôæµè¿›é˜¶ï¼šRebase è¿˜æ˜¯ Mergeï¼Ÿ</h2>
             <div class="meta">2026-07-15 Â· é˜…è¯» 1,892 Â· å·¥å…·</div>
             <p>å›¢é˜Ÿåä½œä¸­ï¼Œåˆ†æ”¯ç®¡ç†ç­–ç•¥å¾€å¾€å†³å®šäº†ä»£ç å†å²çš„æ•´æ´ç¨‹åº¦ã€‚ä»Šå¤©æˆ‘ä»¬æ¥èŠèŠä»€ä¹ˆæ—¶å€™è¯¥ç”¨ rebase...</p>
-            <span class="tag">Git</span>
-            <span class="tag">DevOps</span>
-        </article>
-    </div>
-    <footer>
-        <p>Alex's Tech Blog Â· Powered by Rust</p>
+            <span class=!YÈ‘Ú]ÜÜ[‚ˆÜ[ˆÛ\ÜÏHR#äFWd÷3Â÷7ãà¢Âö¥±”ø(€€€€ğ½‘¥Øø(€€€€ñ™½½Ñ•Èø(€€€€€€€€ñÀù±•às Tech Blog Â· Powered by Rust</p>
     </footer>
 </body>
 </html>"#;
 
 const BLOCKED_DOMAINS: &[&str] = &[
-    "speedtest.net", "fast.com", "speedtest.cn", "speed.cloudflare.com", "speedof.me",
-    "testmy.net", "bandwidth.place", "speed.io", "librespeed.org", "speedcheck.org",
-];
+    "speedtest.net", "fast.com",  ÜYY\İ˜Ûˆ‹œÜYY˜ÛİY›\™K˜ÛÛH‹œÜYYÙ‹›YH‹ˆ\İ^K›™]‹˜˜[™ÚYœXÙH‹œÜYYš[È‹›Xœ™\ÜYY›Ü™È‹œÜYYÚXÚË›Ü™È‹—NÂ‚‹ËËÈ9aj9l`9i#yå*9æ¡ÛY[;ï#:!ê¹n)º/ç¹£©y¬h™›ˆØÛY[
 
-/// å…¨å±€å¤ç”¨çš„ HTTP Clientï¼Œè‡ªå¸¦è¿æ¥æ± 
-fn http_client() -> &'static reqwest::Client {
-    static CLIENT: OnceLock<reqwest::Client> = OnceLock::new();
-    CLIENT.get_or_init(|| {
-        reqwest::Client::builder()
-            .timeout(Duration::from_secs(10))
-            .pool_idle_timeout(Duration::from_secs(90))
-            .tcp_keepalive(Duration::from_secs(30))
-            .build()
-            .unwrap_or_else(|_| reqwest::Client::new())
-    })
-}
-
-// ==================== é…ç½® ====================
-
-struct Config {
-    uuid: String,
-    domain: String,
-    sub_path: String,
-    name: String,
-    ws_path: String,
-    port: u16,
-    debug: bool,
-}
-
-impl Config {
+HOˆ	‰Üİ]XÈ™\]Ù\İÛY[Âˆİ]XÈÓQS•ˆÛ˜ÙSØÚÏ™\]Ù\İÛY[ˆHÛ˜ÙSØÚÎ›™]Ê
+NÂˆÓQS•™Ù]ÛÜ—Ú[š]
+Âˆ™\]Ù\İÛY[˜V–ÆFW"‚¢çF–ÖV÷WB„GW&F–öã£¦g&öÕ÷6V72ƒ’¢çööÅö–FÆU÷F–ÖV÷WB„GW&F–öã£¦g&öÕ÷6V72ƒ“’¢çF7ö¶VWÆ—fR„GW&F–öã£¦g&öÕ÷6V72ƒ3’¢æ¥± ¤(€€€€€€€€€€€€¹Õ¹İÉ…Á}½É}•±Í”¡ñ}ğÉ•Åİ•ÍĞèé±¥•¹Ğèé¹•Ü ¤¤(€€€ô¤)ô((¼¼€ôôôôôôôôôôôôôôôôôôôôƒ¦7½® ====================
+İV7B6öæf–r°¢WV–C¢7G&–ä°(€€€‘½µ…¥¸èMÑÉ¥¹œ°(€€€ÍÕ‰}Á…Ñ èMÑÉ¥¹,
+    name: StrinKˆÜ×Ü]ˆİš[’À¢÷'C¢SbÀ¢FV'Vs¢&ööÂÀ´()¥µÁ°½¹™¥ {
     fn from_env() -> Self {
-        let uuid = env::var("UUID")
-            .unwrap_or_else(|_| "d342d11e-d424-4583-b36e-524ab1f0afa4".to_string());
-        let domain = env::var("DOMAIN").unwrap_or_default();
-        let sub_path = env::var("SUB_PATH").unwrap_or_else(|_| "sub".to_string());
-        let name = env::var("NAME").unwrap_or_else(|_| "rust-ws".to_string());
-
-        let raw_ws = env::var("WSPATH")
-            .unwrap_or_else(|_| uuid[..8.min(uuid.len())].to_string());
-        let ws_path = raw_ws.trim_matches('/').to_string();
-
-        let mut port = 3000u16;
-        for key in ["SERVER_PORT", "PORT"] {
-            if let Ok(v) = env::var(key) {
-                let v = v.trim();
-                if !v.is_empty() && v != "0" {
-                    if let Ok(p) = v.parse::<u16>() {
-                        if p > 0 {
-                            port = p;
-                            break;
-                        }
-                    }
-                }
-            }
-        }
-        let debug = env::var("DEBUG").unwrap_or_default().to_lowercase() == "true";
+        let uuid = emf"‚%UT”B"¢çVİÉ…Á}½É}•±Í”¡ñ}ğ€‰ÌĞÉÄÅ”µĞÈĞ´ĞÔàÌµˆÌÙ”´ÔÈÑ…ˆÅ˜Á…™„Ğˆ¹Ñ½}ÍÑÉ¥¹());
+        let domain = emf"‚$DôÔ”â"’çVçw&ö÷%öFVfVÇB‚“°¢ÆWB7V%÷F‚ÒVØèæar("SUB_PATH").umÜ˜\ÛÜ—Ù[ÙJß7V""çFõ÷7G&–ä ¤¤ì(€€€€€€€±•Ğ¹…µ”€ô•¹ØèéÙ…È ‰95ˆ¤¹Õ·rap_or_else(|_|  \İ]ÜÈ‹Fõ÷7G&–ær‚’“° ¢ÆWB&u÷w2ÒVçc£§f"‚%u5D‚"¢çVçw&ö÷%öVÇ6R‡Å÷ÂWV–E²âã‚æÖ–â‡WV–BæÆVâ‚’•ÒçFõ÷7G&–ä ¤¤ì(€€€€€€€±•ĞİÍ}Á…Ñ €ôÉ…İ}İÌ´rim_matches(ÉÊKFõ÷7G&–ær‚“° ¢ÆWB×WB÷€ô€ÌÀÀÁÔÄØì(€€€€€€€™½È­•ä¥¸l‰MIYI}A=IPˆ°€‰A=IP‰tì(€€€€€€€€€€€¥˜±•Ğ=¬¡Ø¤€ô•¶:9˜\ŠÙ^JHÂˆ]ˆH‹š[J
+NÂˆYˆ]‹š\×Ù[\J
+H	‰ˆˆOHŒˆÂˆYˆ]ÚÊ
+HH‹”èèñÔÄØø ¤ì(€€€€€€€€€€€€€€€€€€€€€€€¥˜À€ø€Àì(€€€€€€€€€€€€€€€€€€€€€€€€€€€Á½ÉĞ€ôÀì(€€€€€€€€€€€€€€€€€€€€€€€€€€€‰É•…¬ì(€€€€€€€€€€€€€€€€€€€€€€€ô(€€€€€€€€€€€€€€€€€€€ô(€€€€€€€€€€€€€€€ô(€€€€€€€€€€€ô(€€€€€€€ô(€€€€€€€±•Ğ‘•‰Õœ€ô•¶:9˜\Š‘P•QÈŠK[w&ö÷%öFVfVÇB‚’Ñ½}±½İ•É…Í” ¤€ôô€‰ÑÅe";
 
         Self {
             uuid,
@@ -162,141 +58,57 @@ impl Config {
             sub_path,
             name,
             ws_path,
-            port,
-            debug,
-        }
-    }
+            poqˆXT°(€€€€€€€ô(€€€ô)ô()ÍÑÉÕĞÁÁMÑ…Ñ”ì(€€€½¹™¥œè½¹™¥,
 }
 
-struct AppState {
-    config: Config,
-}
-
-// ==================== ç«¯å£æ£€æµ‹ ====================
-
-fn is_port_available(port: u16) -> bool {
-    TcpListener::bind(("0.0.0.0", port)).is_ok()
-}
-
-fn find_available_port(start: u16) -> Option<u16> {
-    for p in start..=65535 {
-        if is_port_available(p) {
+// ==================== êëùcèù¨à9­bÈOOOOOOOOOOOOOOOOOOOB‚™›ˆ\×ÜÜEöf–Æ&ÆR‡÷èÔÄØ¤€´ø‰½½°ì(€€€QÁ1¥ÍÑ•¹•Èèé‰¥¹  ˆÀ¸À¸À¸Àˆ°Á½ÉĞ¤¤¹¥Í}½¬ ¤)ô()™¸™¥¹‘}…Ù…¥±…‰±•}Á½ÉĞ¡ÍÑ…ÉĞèÔÄØ¤€´ø=ÁÑ¥½¸ñÔÄØøì(€€€™½ÈÀ¥¸ÍÑ…ÉĞ¸¸ôØÔÔÌÔì(€€€€€€€¥˜¥Í}Á½Ä_available(p) {
             return Some(p);
         }
     }
     None
 }
 
-// ==================== åŸŸåå±è”½ ====================
+// ==================== åçùd#ylcú%/HOOOOOOOOOOOOOOOOOOOB‚™›ˆ\×Ø›ØÚÙYÙÛXZ[ŠÜİˆ	œİŠHOˆ›ÛÛÂˆ]ÜİØ—FW2Ò†÷7Bæ5ö'—FW2‚“°¢$Äô4´TEôDôÔ”å2æ—FW"‚’æç’‡Æ&Æö6¶VGÂ°¢ÆWB"Ò&Æö6¶VBæ5ö'—FW2‚“°¢–b†÷7Eö%Ñ•Ì¹±•¸ ¤€ôôˆ¹±•¸ ¤(€€€€€€€€€€€€˜˜¡½ÍÑ}‰åÑ•Ì(€€€€€€€€€€€€€€€€¹¥Ñ•È ¤(€€€€€€€€€€€€€€€€¹é¥À¡ˆ¤(€€€€€€€€€€€€€€€€¹…±°¡ğ¡ °¥ğ ¹•Å}¥¹½É•}…Í¥¥}…Í”¡¤¤(€€€€€€€ì(€€€€€€€€€€€É•ÑÕÉ¸ÑÉÕ”ì(€€€€€€€ô(€€€€€€€±•ĞÁÉ•™¥á}±•¸€ôˆ¹±•¸ ¤€¬€Äì(€€€€€€€¥˜¡½ÍÑ}‰åÑ•Ì¹±•¸ ¤€øÁÉ•™¥á}±•¸(€€€€€€€€€€€€˜˜¡½ÍÑ}‰åÑ•Ím¡½ÍÑ}‰tes.len() - prefix_len] == b'.ˆ	‰ˆÜİØ—FW5¶†÷7Eö'—FW2æÆVâ‚’Ò"æÆVâ‚’âåĞ¢æ—FW"‚¢ç¦—†"¢æÆÂ‡Â†‚ÂB—Â‚æWö–væ÷&Uö66–•ö66R†B’¢°¢&WGW&âG”ì(€€€€€€€ô(€€€€€€€™…±Í”(€€€ô¤)ô((¼¼€ôôôôôôôôôôôôôôôôôôôô%@€¼%M@ƒš:‹šÖ,€ôôôôôôôôôôôôôôôôôôôô()…Íå¹Œ™¸É•Í½±Ù•}¡½ÍĞ¡¡½ÍĞè€“tr) -> StrinHÂˆYˆÜİœ\œÙN\YŠ
+Kš\×ÛÚÊ
+HÂˆ™]\›ˆÜİ×Üİš[’‚“°¢Ğ¢ÆWB6Æ–VçBÒ‡GGö6Æ–VĞ ¤ì(€€€±•ĞÕÉ°€ô™½Éµ…Ğ„ ‰¡ÑÑÁÌè¼½‘¹Ì¹oo[KÜ™\ÛÛ™OÛ˜[YO^ßIG—SÔ"Â†÷7B“°¢–bÆWBö²„ö²‡&W7’’ÒF–ÖV÷WB„GW&F–öã£¦g&öÕ÷6V72ƒR’Â6Æ–VçBævWB‚gW&Â’ç6VæB‚’’æv—B°¢–b&W7ÍÑ…ÑÕÌ ¤¹¥Í}ÍÕ•ÍÌ ¤ì(€€€€€€€€€€€¥˜±•Ğ=¬¡©Í½¸¤€ôÉ•ÍÀ¹£on::<Value>().await {
+                if let Some(answepÊHH6öâå•Ğ ‰¹Íİ•Èˆ¤¹…¹‘}Ñ¡•¸¡ñ…ğ„¹…Í}…ÉÉ…ä ¤¤ì(€€€€€€€€€€€€€€€€€€€™½È…¹Ì¥¸…¹Íİ•Ã {
+                        if alË™Ù]
+\HŠK˜[™İ[Š˜\×ÚM
 
-fn is_blocked_domain(host: &str) -> bool {
-    let host_bytes = host.as_bytes();
-    BLOCKED_DOMAINS.iter().any(|blocked| {
-        let b = blocked.as_bytes();
-        if host_bytes.len() == b.len()
-            && host_bytes
-                .iter()
-                .zip(b)
-                .all(|(h, d)| h.eq_ignore_ascii_case(d))
-        {
-            return true;
-        }
-        let prefix_len = b.len() + 1;
-        if host_bytes.len() > prefix_len
-            && host_bytes[host_bytes.len() - prefix_len] == b'.'
-            && host_bytes[host_bytes.len() - b.len()..]
-                .iter()
-                .zip(b)
-                .all(|(h, d)| h.eq_ignore_ascii_case(d))
-        {
-            return true;
-        }
-        false
-    })
-}
+JHOHÛÛYJJHÂˆYˆ]ÛÛYJ\
+HH[œË™Ù]
+™]HŠK˜[™İ[Š˜\×ÜİŠ
+JHÂˆ™]\›ˆ\Fõ÷7G&–ær‚“°¢Ğ¢Ğ¢Ğ¢Ğ¢Ğ¢Ğ¢Ğ¢†÷7BçFõ÷7G&–ær‚§Ğ ¦7–æ2fâ•Ñ}¥ÍÀ ¤€´øMÑÉ¥¹ {
+    let cliemHØÛY[
 
-// ==================== IP / ISP æ¢æµ‹ ====================
-
-async fn resolve_host(host: &str) -> String {
-    if host.parse::<IpAddr>().is_ok() {
-        return host.to_string();
-    }
-    let client = http_client();
-    let url = format!("https://dns.google/resolve?name={}&type=A", host);
-    if let Ok(Ok(resp)) = timeout(Duration::from_secs(5), client.get(&url).send()).await {
-        if resp.status().is_success() {
-            if let Ok(json) = resp.json::<Value>().await {
-                if let Some(answers) = json.get("Answer").and_then(|a| a.as_array()) {
-                    for ans in answers {
-                        if ans.get("type").and_then(|t| t.as_i64()) == Some(1) {
-                            if let Some(ip) = ans.get("data").and_then(|d| d.as_str()) {
-                                return ip.to_string();
-                            }
-                        }
-                    }
-                }
-            }
-        }
-    }
-    host.to_string()
-}
-
-async fn get_isp() -> String {
-    let client = http_client();
-    if let Ok(Ok(resp)) = timeout(
-        Duration::from_secs(3),
-        client
-            .get("https://api.ip.sb/geoip")
-            .header("User-Agent", "Mozilla/5.0")
-            .send(),
+NÂˆYˆ]ÚÊÚÊ™\Ü
+JHH[Y[İ]
+ˆ\˜][Û™œ›ÛWÜÙXÜÊÊKˆÛY[@¢ævWB‚&‡GG3¢òö’æ—ç6"övVö—"¢æ†VFW"‚%W6W"Ô•¹Ğˆ°€‰5½é¥±±„¼Ô¸Àˆ¤(€€€€€€€€€€€€³end(),
     )
     .await
     {
         if resp.status().is_success() {
             if let Ok(json) = resp.json::<Value>().await {
-                let cc = json.get("country_code").and_then(|v| v.as_str()).unwrap_or("");
-                let isp = json.get("isp").and_then(|v| v.as_str()).unwrap_or("");
-                return format!("{}-{}", cc, isp.replace(' ', "_"));
-            }
-        }
-    }
-    if let Ok(Ok(resp)) = timeout(
-        Duration::from_secs(3),
-        client
-            .get("http://ip-api.com/json")
-            .header("User-Agent", "Mozilla/5.0")
-            .send(),
-    )
-    .await
-    {
-        if resp.status().is_success() {
-            if let Ok(json) = resp.json::<Value>().await {
-                let cc = json.get("countryCode").and_then(|v| v.as_str()).unwrap_or("");
-                let org = json.get("org").and_then(|v| v.as_str()).unwrap_or("");
-                return format!("{}-{}", cc, org.replace(' ', "_"));
-            }
-        }
-    }
-    "Unknown".to_string()
-}
+                let cc = hÛÛ‹–WB‚&6÷VçG%}½‘”ˆ¤¹…¹‘}Ñ¡•¸¡ñÙğØ¹…Í}ÍÑÈ ¤¤¹Õ·rap_or("");
+                let isp = json.get("isp").and_then(|w‹˜\×ÜİŠ
+JK[Ü˜\ÛÜŠˆŠNÂˆ™]\›ˆ›Ü›X]JßK^ßH‹ØË\Üœ™\XÙJrÂ%ò"’“°¢Ğ¢Ğ¢Ğ¢–bÆWBö²„ö²‡&W7’’ÒF–ÖV÷WB€¢GW&F–öã£¦g&öÕ÷6V72ƒ2’À¢6Æ–VĞ(€€€€€€€€€€€€¹•Ğ ‰¡ÑÑÀè¼½¥Àµ…Á¤¹½´½£on")
+            .header("User-Agem‹“[Şš[KÍKŒŠBˆœÙ[™
 
-/// è·å–å…¬ç½‘ IPã€‚æ— åŸŸåæ—¶è‡ªåŠ¨æ¢æµ‹ï¼Œæœ‰åŸŸåæ—¶ç›´æ¥ä½¿ç”¨åŸŸåã€‚
-async fn get_public_ip(config: &Config) -> String {
-    if !config.domain.is_empty() && config.domain != "your-domain.com" {
-        return config.domain.clone();
+Kˆ
+Bˆ˜]ØZ]ˆÂˆYˆ™\Üœİ]\Ê
+Kš\×ÜİXØÙ\ÜÊ
+HÂˆYˆ]ÚÊ6öâ’Ò&W7æ§6öã££ÅfÇVSâ‚’æv—B°¢ÆWB62Ò§6öâævWB‚&6÷VÑÉå½‘”ˆ¤¹…¹‘}Ñ¡•¸¡ñÜ v.as_str()).unwrap_or("");
+                let org = json.get("orHŠK˜[™İ[ŠŸ‹˜\×ÜİŠ
+JKVçw&ö÷"‚""“°¢&WGW&âf÷&ÖB‚'·Ò×·Ò"Â62Â÷$²eplace(' —ÈŠJNÂˆBˆBˆBˆ•[šÛ›İÛˆ‹×Üİš[™Ê
+BŸB‚‹ËËÈ:#­ùcå¹ak9ïdHT8à ¹¥è9gçùd#y¥íº!ê¹bª9£¨¹­bûï#9§"ygçùd#y¥í¹æí9£©y/oùå*9gçùd#xà ‚˜\Ş[˜È›ˆÙ]ÜX›X×Ú\
+ÛÛ™šS¢d6öæf”¤€´øMÑÉ¥¹œì(€€€¥˜€…½¹™¥œ¹‘½µ…¥¸¹¥Í}•µÁÑä ¤€˜˜½¹™¥œ¹‘½µ…¥¸€„ô€‰å½ÕÈµ‘½µ…¥¸¹½´ˆì(€€€€€€€É•ÑÕÉ¸½¹™¥.domain.clone();
     }
     let client = http_client();
     // å°è¯•å¤šä¸ª IP æ¢æµ‹æœåŠ¡
-    let endpoints = [
-        "https://api-ipv4.ip.sb/ip",
-        "https://ifconfig.me/ip",
-        "https://api.ipify.org",
-    ];
-    for url in &endpoints {
-        if let Ok(Ok(resp)) = timeout(Duration::from_secs(5), client.get(*url).send()).await {
-            if resp.status().is_success() {
-                if let Ok(ip) = resp.text().await {
-                    let ip = ip.trim().to_string();
+    let endpoimÈHÂˆšÎ‹ËØ\KZ\š\6"ö—"À¢&‡GG3¢òö–f6öæf–ræÖRö—"À¢&‡GG3¢òö’æ—–g’æ÷&r"À¢Ó°¢f÷"W&Â–âfVæGö–ÑÌì(€€€€€€€¥˜±•Ğ=¬¡=¬¡É•ÍÀ¤¤€ôÑ¥µ•½ÕĞ¡ÕÉ…Ñ¥½¸èé’om_secs(5), cliem™Ù]
+
+\›
+K6VæB‚’’æv—B°¢–b&W7ÍÑ…ÑÕÌ ¤¹¥Í}ÍÕ•ÍÌ ¤ì(€€€€€€€€€€€€€€€¥˜±•Ğ=¬¡¥À¤€ôÉ•ÍÀ¹Ñ•áĞ ¤¹…İ…¥Ğì(€€€€€€€€€€€€€€€€€€€±•Ğ¥À€ô¥À´rim().to_string();
                     if !ip.is_empty() {
                         return ip;
                     }
@@ -307,160 +119,65 @@ async fn get_public_ip(config: &Config) -> String {
     "127.0.0.1".to_string()
 }
 
-// ==================== åè®®è§£æ ====================
-
-// SOCKS5 é£æ ¼åœ°å€è§£æï¼šATYP + Host + Port(2 BE)
-// è¿”å› offset ä¸ºç›¸å¯¹ data çš„å·²æ¶ˆè´¹å­—èŠ‚æ•°
-fn parse_socks5_request(data: &[u8]) -> Option<(String, u16, usize)> {
-    if data.is_empty() {
-        return None;
-    }
-    let atyp = data[0];
-    let mut offset = 1usize;
-    let (host, new_offset) = match atyp {
-        1 => {
-            // IPv4
-            if offset + 4 > data.len() {
-                return None;
-            }
-            let ip = format!(
-                "{}.{}.{}.{}",
-                data[offset],
-                data[offset + 1],
-                data[offset + 2],
-                data[offset + 3]
+// ==================== åè®®è§£æ¤OOOOOOOOOOOOOOOOOOOB‚‹ËÈÓĞÒÔÍH:hã¹¨/9KV¢šï¼šATYP + Host + Poq
+ˆ‘JB‹ËÈ:/å9fçˆÙ™6WBK‹®nã–¾ä‘…Ñ„ƒš„å·²æ¶ˆè´¹keú" ¹¥l™›ˆ\œÙWÜÛØÚÜÍWÜ™\]Y\İ
+]Nˆ	–İNJHOˆÜ[Û
+İš[’ÂSbÂW6—¦R“â°¢–bFFæ—5öV×G’‚’°¢&WGW&âæöæS°¢Ğ¢ÆWBG—ÒFF³Ó°¢ÆWB×WBöfg6WBÒW6—¦S°¢ÆWB††÷7BÂæWuööfg6WB’ÒÖF6‚G—°¢Óâ°¢òò•c@¢–böfM•Ğ€¬€Ğ€ø‘…Ñ„¹±•¸ ¤ì(€€€€€€€€€€€€€€€É•ÑÕÉ¸9½¹”ì(€€€€€€€€€€€ô(€€€€€€€€€€€±•Ğ¥À€ô™½Éµ…Ğ„ (€€€€€€€€€€€€€€€€‰íô¹íô¹íô¹íôˆ°(€€€€€€€€€€€€€€€‘…Ñ…m½™™Í•Ñt°(€€€€€€€€€€€€€€€‘…Ñ…m½™™Í•Ğ€¬€Åt°(€€€€€€€€€€€€€€€‘…Ñ…m½™™Í•Ğ€¬€Ét°(€€€€€€€€€€€€€€€‘…Ñ…m½™“et + 3]
             );
             (ip, offset + 4)
         }
         3 => {
-            // åŸŸå
-            if offset >= data.len() {
-                return None;
-            }
-            let len = data[offset] as usize;
-            offset += 1;
-            if offset + len > data.len() {
-                return None;
-            }
-            let domain = String::from_utf8_lossy(&data[offset..offset + len]).to_string();
-            (domain, offset + len)
-        }
-        4 => {
-            // IPv6
-            if offset + 16 > data.len() {
-                return None;
-            }
-            let mut ip = String::new();
-            for i in 0..8 {
-                if i > 0 {
-                    ip.push(':');
+            // åŸùd#BˆYˆÙ™œÙ]H]K›[Š
+HÂˆ™]\›ˆ›Û™NÂˆBˆ][ˆH]VÛÙ™œÙ]H\È\Ú^™NÂˆÙ™œÙ]
+ÏHNÂˆYˆÙ™œÙ]
+È[ˆˆ]K›[Š
+HÂˆ™]\›ˆ›Û™NÂˆBˆ]ÛXZ[ˆHİš[“£¦g&öÕ÷WFc…öÆ÷77’‚fFF¶öfg6WBâæöfg6WB²ÆVåÒ’çFõ÷7G&–ær‚“°¢†FöÖ–âÂöfg6WB²ÆVâ¢Ğ¢BÓâ°¢òò•c`¢–böfg6WB²bâFFæÆVâ‚’°¢&WGW&âæöæS°¢Ğ¢ÆWB×WB—Ò7G&–æs£¦æWr‚“°¢f÷"’–ââã‚°¢–b’â°¢—ÁÕÍ  œè);
                 }
-                ip.push_str(&format!(
-                    "{:02x}{:02x}",
-                    data[offset + i * 2],
-                    data[offset + i * 2 + 1]
-                ));
-            }
-            (ip, offset + 16)
-        }
-        _ => return None,
-    };
-    offset = new_offset;
-    if offset + 2 > data.len() {
-        return None;
-    }
-    let port = u16::from_be_bytes([data[offset], data[offset + 1]]);
-    offset += 2;
-    Some((host, port, offset))
-}
-
-// VLESS: ver(0) + uuid(16) + addons_len(1) + addons + cmd(1) + socks5_addr
-fn parse_vless_request(data: &[u8], uuid: &str) -> Option<(String, u16, usize)> {
-    if data.len() < 19 || data[0] != 0 {
-        return None;
-    }
-    let uuid_bytes = match uuid::Uuid::parse_str(uuid) {
-        Ok(u) => *u.as_bytes(),
-        Err(_) => return None,
-    };
-    if data[1..17] != uuid_bytes {
-        return None;
-    }
-    let addons_len = data[17] as usize;
-    let cmd_offset = 18 + addons_len;
-    if cmd_offset >= data.len() {
-        return None;
-    }
-    if data[cmd_offset] != 1 {
-        // cmd=1 TCP
-        return None;
-    }
-    let socks5_offset = cmd_offset + 1;
-    if socks5_offset >= data.len() {
-        return None;
-    }
-    parse_socks5_request(&data[socks5_offset..])
-        .map(|(host, port, socks5_off)| (host, port, socks5_offset + socks5_off))
+                ip,\ÚÜİŠ	™›Ü›X]JˆÎŒ^ÎŒH‹ˆ]VÛÙ™œÙ]
+ÈH
+ˆ—Kˆ]VÛÙ™œÙ]
+ÈH
+ˆˆ
+ÈWBˆ
+JNÂˆBˆ
+\Ù™œÙ]
+ÈMŠBˆBˆÈOˆ™]\›ˆ›Û™KˆNÂˆÙ™œÙ]H™]×ÛÙ™œÙ]ÂˆYˆÙ™œÙ]
+Èˆˆ]K›[Š
+HÂˆ™]\›ˆ›Û™NÂˆBˆ]ÜBÒSc£¦g&öÕö&Uö%Ñ•Ì¡m‘…Ñ…m½™™Í•Ñt°‘…Ñ…m½™™Í•Ğ€¬€Åut¤ì(€€€½™™Í•Ğ€¬ô€Èì(€€€M½µ” ¡¡½ÍĞ°Á½ÉĞ°½™™Í•Ğ¤¤)ô((¼¼Y1MLèÙ•È À¤€¬ÕÕ¥ ÄØ¤€¬…‘‘½³_len(1) + addons + cmd(1) + socks5_addr
+fn parse_vless_request(data: &[u8], uuid: $İŠHOˆÜ[Û
+İš[™ËLM‹\Ú^™JOˆÂˆYˆ]K›[Š
+HNH]VÌHOHÂˆ™]\›ˆ›Û™NÂˆBˆ]]ZYØ]\ÈHX]Ú]ZY•]ZYœ\œÙWÜİŠ]ZY
+HÂˆÚÊJHOˆ
+K˜\×Ø]\Ê
+Kˆ\œŠÊHOˆ™]\›ˆ›Û™KˆNÂˆYˆ]VÌK‹ŒM×HOH]ZYØ]\ÈÂˆ™]\›ˆ›Û™NÂˆBˆ]YÛ5öÆVâÒFF³uÒ2W6—¦S°¢ÆWB6ÖEööfM•Ğ€ô€Äà€¬…‘‘½¹Í}±•¸ì(€€€¥˜µ‘}½™™Í•Ğ€øô‘…Ñ„¹±•¸ ¤ì(€€€€€€€É•ÑÕÉ¸9½¹”ì(€€€ô(€€€¥˜‘…Ñ…mµ‘}½™™Í•Ñt€„ô€Äì(€€€€€€€€¼¼µôÄQ@(€€€€€€€É•ÑÕÉ¸9½¹”ì(€€€ô(€€€±•ĞÍ½­ÌÕ}½™™Í•Ğ€ôµ‘}½™™Í•Ğ€¬€Äì(€€€¥˜Í½­ÌÕ}½™™Í•Ğ€øô‘…Ñ„¹±•¸ ¤ì(€€€€€€€É•ÑÕÉ¸9½¹”ì(€€€ô(€€€Á…ÉÍ•}Í½­ÌÕ}É•ÅÕ•ÍĞ ™‘…Ñ…mÍ½­ÌÕ}½™™Í•Ğ¸¹t¤(€€€€€€€€¹µ…À¡ğ¡¡½ÍĞ°Á½ÉĞ°Í½­ÌÕ}½™˜¥ğ€¡¡½ÍĞ°Á½Ä, socks5_offset + socks5_off))
 }
 
 // Trojan WS: sha224(uuid)(56) + \r\n + socks5_addr
-fn parse_trojan_request(data: &[u8], uuid: &str) -> Option<(String, u16, usize)> {
-    if data.len() < 58 {
-        return None;
-    }
-    let received_hash = std::str::from_utf8(&data[..56]).ok()?;
-    let expected = trojan_uuid_hash(uuid);
-    if received_hash != expected {
-        return None;
-    }
-    let mut offset = 56usize;
-    if data.len() >= offset + 2 && &data[offset..offset + 2] == b"\r\n" {
-        offset += 2;
-    }
-    if offset >= data.len() {
-        return None;
-    }
-    parse_socks5_request(&data[offset..])
-        .map(|(host, port, socks5_off)| (host, port, offset + socks5_off))
-}
+fn papÙWİ›Ú˜[—Ü™\]Y\İ
+]Nˆ	–İNK]ZYˆ	œİŠHOˆÜ[Û
+İš[™ËLM‹\Ú^™JOˆÂˆYˆ]K›[Š
+HNÂˆ™]\›ˆ›Û™NÂˆBˆ]™XÙZ]™YÚ\ÚHİœİ™œ›ÛWİ]
+	™]VË‹M—JK›ÚÊ
+OÎÂˆ]^XİYH›Ú˜[—İ]ZYÚ\Ú
+]ZY
+NÂˆYˆ™XÙZ]™YÚ\ÚOH^XİYÂˆ™]\›ˆ›Û™NÂˆBˆ]]]Ù™œÙ]HMW6—¦S°¢–bFFæÆVâ‚’ãÒöfg6WB²"bbfFF¶öfM•Ğ¸¹½™™Í•Ğ€¬€Ét€ôôˆ‰qÉq¸ˆì(€€€€€€€½™™Í•Ğ€¬ô€Èì(€€€ô(€€€¥˜½™™Í•Ğ€øô‘…Ñ„¹±•¸ ¤ì(€€€€€€€É•ÑÕÉ¸9½¹”ì(€€€ô(€€€Á…ÉÍ•}Í½­ÌÕ}É•ÅÕ•ÍĞ ™‘…Ñ…m½™™Í•Ğ¸¹t¤(€€€€€€€€¹µ…À¡ğ¡¡½ÍĞ°Á½Ä, socks5_off)| (host, port, offset + socks5_off))B‚™›ˆ›Ú˜[—İ]ZYÚ\Ú
+]ZYˆ	7G"’Óâ7G&–äì(€€€±•ĞµÕĞ¡…Í¡•È€ôM¡„ÈÈĞèé¹•Ü ¤ì(€€€¡…Í¡•È¹ÕÁ‘…Ñ”¡ÕÕ¥¹É•Á±…” œ´œ°€ˆˆ¤¹…Í}‰åÑ•Ì ¤¤ì(€€€¡•àèé•¹½‘”¡¡…Í¡•È¹™¥¹…±¥é” ¤¤-
 
-fn trojan_uuid_hash(uuid: &str) -> String {
-    let mut hasher = Sha224::new();
-    hasher.update(uuid.replace('-', "").as_bytes());
-    hex::encode(hasher.finalize())
-}
+// Shadowsocks: æí9£©HÛØÚÜÍWØY»ï"9¥è9b¨9ká¹cæ9/dûï"B™›ˆ\œÙWÜÚYİÜÛØÚÜ×Ü™\]Y\İ
+]Nˆ	–İNJHOˆÜ[Û
+İš[™ËLM‹\Ú^™JOˆÂˆ\œÙWÜÛØÚÜÍWÜ™\]Y\İ
+]JBŸB‚‹ËÈ“QTÔÎˆ™\ŠJH
+È]ZY
+MŠH
+ÈZY
 
-// Shadowsocks: ç›´æ¥ socks5_addrï¼ˆæ— åŠ å¯†å˜ä½“ï¼‰
-fn parse_shadowsocks_request(data: &[u8]) -> Option<(String, u16, usize)> {
-    parse_socks5_request(data)
-}
-
-// VMESS: ver(1) + uuid(16) + aid(4) + cmd(1) + socks5_addr
-fn parse_vmess_request(data: &[u8], uuid: &str) -> Option<(String, u16, usize)> {
-    if data.len() < 25 || data[0] != 1 {
-        return None;
-    }
-    let uuid_bytes = match uuid::Uuid::parse_str(uuid) {
-        Ok(u) => *u.as_bytes(),
-        Err(_) => return None,
-    };
-    if data[1..17] != uuid_bytes {
-        return None;
-    }
-    let cmd_offset = 21;
-    if cmd_offset >= data.len() {
-        return None;
-    }
-    if data[cmd_offset] != 1 {
-        // cmd=1 TCP
-        return None;
-    }
-    let socks5_offset = cmd_offset + 1;
-    if socks5_offset >= data.len() {
-        return None;
-    }
-    parse_socks5_request(&data[socks5_offset..])
-        .map(|(host, port, socks5_off)| (host, port, socks5_offset + socks5_off))
+H
+ÈÛY
+JH
+ÈÛØÚÜÍWØY‚™›ˆ\œÙWİ›Y\Ü×Ü™\]Y\İ
+]Nˆ	–İNK]ZYˆ	œİŠHOˆÜ[Û
+İš[™ËLM‹\Ú^™JOˆÂˆYˆ]K›[Š
+HH]VÌHOHHÂˆ™]\›ˆ›Û™NÂˆBˆ]]ZYØ—FW2ÒÖF6‚WV–C£¥WV–C£§'6U÷7G"‡WV–B’°¢ö²‡R’Óâ§Ræ5ö'—FW2‚’À¢W'"…ò’Óâ&WGW&âæöæRÀ¢Ó°¢–bFF³âãuÒÒWV–Eö%Ñ•Ìì(€€€€€€€É•ÑÕÉ¸9½¹”ì(€€€ô(€€€±•Ğµ‘}½™™Í•Ğ€ô€ÈÄì(€€€¥˜µ‘}½™™Í•Ğ€øô‘…Ñ„¹±•¸ ¤ì(€€€€€€€É•ÑÕÉ¸9½¹”ì(€€€ô(€€€¥˜‘…Ñ…mµ‘}½™™Í•Ñt€„ô€Äì(€€€€€€€€¼¼µôÄQ@(€€€€€€€É•ÑÕÉ¸9½¹”ì(€€€ô(€€€±•ĞÍ½­ÌÕ}½™™Í•Ğ€ôµ‘}½™™Í•Ğ€¬€Äì(€€€¥˜Í½­ÌÕ}½™™Í•Ğ€øô‘…Ñ„¹±•¸ ¤ì(€€€€€€€É•ÑÕÉ¸9½¹”ì(€€€ô(€€€Á…ÉÍ•}Í½­ÌÕ}É•ÅÕ•ÍĞ ™‘…Ñ…mÍ½­ÌÕ}½™™Í•Ğ¸¹t¤(€€€€€€€€¹µ…À¡ğ¡¡½ÍĞ°Á½ÉĞ°Í½­ÌÕ}½™˜¥ğ€¡¡½ÍĞ°Á½Ä, socks5_offset + socks5_off))
 }
 
 // ==================== TCP è½¬å‘ ====================
@@ -468,404 +185,151 @@ fn parse_vmess_request(data: &[u8], uuid: &str) -> Option<(String, u16, usize)> 
 async fn relay_tcp(ws: WebSocket, host: String, port: u16, rest_data: &[u8]) {
     if is_blocked_domain(&host) {
         println!("DEBUG - Blocked domain: {}", host);
-        let _ = ws
-            .close(Message::CloseFrameReason {
-                code: axum::extract::ws::CloseCode::from(4029),
-                reason: "blocked".into(),
-            })
-            .await;
+        let _ = ws.close().await;
         return;
     }
 
     let resolved = resolve_host(&host).await;
     let mut tcp = match timeout(
-        Duration::from_secs(5),
-        TcpStream::connect((resolved.as_str(), port)),
-    )
-    .await
-    {
-        Ok(Ok(s)) => s,
-        Ok(Err(e)) => {
-            println!("DEBUG - TCP connect failed: {}:{} err={}", host, port, e);
-            let _ = ws
-                .close(Message::CloseFrameReason {
-                    code: axum::extract::ws::CloseCode::from(4501),
-                    reason: "connect-failed".into(),
-                })
-                .await;
+        Duration::d›ÛWÜÙXÜÊJKˆÜİ™X[N˜ÛÛ›™Xİ
+
+™\ÛÛ™Y˜\×ÜİŠ
+KÜB’’À¢¢æv—@¢°¢ö²„ö²‡2’’Óâ2À¢ö²„W'"†R’’Óâ°¢&–çFÆâ‚$DT%TrÒD56öææV7Bf–ÆVC¢·Ó­ô•ÉÈõíôˆ°¡½ÍĞ°Á½Ä, e);
+            let _ = ws.close().await;
             return;
         }
         Err(_) => {
-            println!("DEBUG - TCP connect timeout: {}:{}", host, port);
-            let _ = ws
-                .close(Message::CloseFrameReason {
-                    code: axum::extract::ws::CloseCode::from(4501),
-                    reason: "connect-timeout".into(),
-                })
-                .await;
-            return;
-        }
-    };
-
-    let _ = tcp.set_nodelay(true);
-
-    // é€ä¼ é¦–åŒ…å‰©ä½™æ•°æ®ï¼ˆå¦‚ TLS Client Helloï¼‰
+            primˆJ‘P•QÈHÔÛÛ›™Xİ[Y[İ]ˆßNßH‹ÜİÜ
+NÂˆ]ÈHÜË˜ÛÜÙJ
+K˜]ØZ]Âˆ™]\›ÂˆBˆNÂ‚ˆ]ÈHÜœÙ]Û›Ù[^JVR“° ¢òò˜şKÊšinXÈ^Xš’öf•°æ®ï¼ˆå¦‚ TLS Client Helloï¼‰
     if !rest_data.is_empty() {
-        if let Err(e) = tcp.write_all(rest_data).await {
-            println!("DEBUG - Write initial rest_data failed: {}", e);
-            let _ = ws
-                .close(Message::CloseFrameReason {
-                    code: axum::extract::ws::CloseCode::from(4501),
-                    reason: "write-failed".into(),
-                })
-                .await;
-            return;
-        }
-    }
-
-    let (mut tcp_read, mut tcp_write) = tcp.split();
-    let (mut sender, mut receiver) = ws.split();
+        if let Err(e) = tcp-Üš]WØ[
+™\İÙ]JK˜]ØZ]Âˆš[FÆâ‚$DT%TrÒw&—FR–æ—F–Â&W7EöFFf–ÆVC¢·Ò"ÂR“°¢ÆWBòÒw2æ6Æ÷6R‚’æv—C°¢&WGW&ã°¢Ğ¢Ğ ¢ÆWB†×WBF7÷&VBÂ×WBF7÷w&—FR’ÒF7ÍÁ±¥Ğ ¤ì(€€€±•Ğ€¡Í•¹‘•È°µÕĞÉ••¥Ù•È¤€ôİÌ³plit();
 
     let ws_to_tcp = async {
         while let Ok(Some(Ok(msg))) = timeout(Duration::from_secs(300), receiver.next()).await {
             match msg {
-                Message::Binary(data) | Message::Text(data) => {
-                    if tcp_write.write_all(&data).await.is_err() {
-                        break;
-                    }
-                }
-                Message::Ping(data) => {
-                    let _ = sender.send(Message::Pong(data)).await;
-                }
-                Message::Pong(_) => {}
-                Message::Close(_) => break,
-            }
-        }
-        let _ = tcp_write.shutdown().await;
+                Message::BinarJ]JHOˆÂˆYˆÜİÜš]KÜš]WØ[
+	™]JK˜]ØZ]š\×Ù\œŠ
+HÂˆ&V³°¢Ğ¢Ğ¢ÖW76”èéQ•áĞ¡‘…Ñ„¤€ôøì(€€€€€€€€€€€€€€€€€€€¥˜ÑÁ}İÉ¥Ñ”·rite_all(data.as_bytes()).await.is_err() {
+                        `™XZÎÂˆBˆBˆY\ÜØVS£¥–ær†FF’Óâ°¢ÆWBòÒ6VæFW"ç6VæB„ÖW76vS£¥öä¡‘…Ñ„¤¤¹…İ…¥Ğì(€€€€€€€€€€€€€€€ô(€€€€€€€€€€€€€€€5•ÍÍ…”èéA½¹œ¡|¤€ôøíô(€€€€€€€€€€€€€€€5•ÍÍ…”èé±½Í”¡|¤€ôø‰É•…¬°(€€€€€€€€€€€ô(€€€€€€€ô(€€€€€€€±•Ğ|€ôÑÁ}İÉ¥Ñ”³hutdown().await;
     };
 
     let tcp_to_ws = async {
         let mut buf = vec![0u8; 65536];
         loop {
-            match tcp_read.read(&mut buf).await {
-                Ok(0) => break,
-                Ok(n) => {
-                    if sender
-                        .send(Message::Binary(buf[..n].to_vec()))
+            match tcp_read.read(&mut aYŠK˜]ØZ]ÂˆÚÊ
+HOˆœ™XZËˆÚÊŠHOˆÂˆYˆÙ[™\‚ˆ6VæB„ÖW76”èé	¥¹…Éä¡‰Õ™l¸¹¹t´o_vec()))
                         .await
-                        .is_err()
-                    {
-                        break;
-                    }
-                }
-                Err(e) => {
-                    println!("DEBUG - TCP read error: {}", e);
-                    break;
-                }
-            }
-        }
-        let _ = sender
-            .send(Message::Close(Message::CloseFrameReason {
-                code: axum::extract::ws::CloseCode::from(1011),
-                reason: "tcp-closed".into(),
-            }))
-            .await;
-    };
-
-    let _ = tokio::join!(ws_to_tcp, tcp_to_ws);
-}
-
-// ==================== WebSocket Handler ====================
-
-async fn handle_socket(socket: WebSocket, state: Arc<AppState>) {
-    let (mut sender, mut receiver) = socket.split();
-
-    let mut buf: Vec<u8> = Vec::with_capacity(8192);
-    let first_msg_timeout = Duration::from_secs(5);
-    let next_msg_timeout = Duration::from_millis(200);
-
-    'outer: loop {
-        let next = match timeout(
-            if buf.is_empty() {
-                first_msg_timeout
-            } else {
-                next_msg_timeout
-            },
-            receiver.next(),
-        )
-        .await
-        {
-            Ok(Some(Ok(Message::Binary(data)))) => data,
+                        .is_epŠ
+BˆÂˆ&V³°¢Ğ¢Ğ¢W'"†R’Óâ°¢&–çFÆâ‚$DT%TrÒD5&VBW	½Èèíôˆ°”¤ì(€€€€€€€€€€€€€€€€€€€‰É•…¬ì(€€€€€€€€€€€€€€€ô(€€€€€€€€€€€ô(€€€€€€€ô(€€€€€€€±•Ğ|€ôÍ•¹‘•È(€€€€€€€€€€€€¹Í•¹¡5•ÍÍ…”èé±½Í”¡M½µ”¡…áÕ´èé•áÑÉ…Ğèçs::CloseFrame {
+                code: axum::extract:9ÜÎÛÜÙPÛÙN™œ›ÛJLLJKˆ™X\ÛÛˆÜXÛÜÙY‹š[Fò‚’À¢Ò’’¢æv—C°¢Ó° ¢ÆWBòÒFö¶–ó£¦¦ö–â‡w5÷Fõ÷F7ÂF7÷Fõ÷w2“°´((¼¼€ôôôôôôôôôôôôôôôôôôôô]•‰M½­•Ğ!…¹‘±•È€ôôôôôôôôôôôôôôôôôôôô()…Íå¹Œ™¸¡…¹‘±•}Í½­•Ğ¡Í½­•Ğè]•‰M½­•Ğ°ÍÑ…Ñ”èÉŒñÁÁMÑ…Ñ”ø¤ì(€€€±•Ğ€¡Í•¹‘•È°µÕĞÉ••¥Ù•È¤€ôÍ½­•Ğ¹ÍÁ±¥Ğ ¤ì((€€€±•ĞµÕĞ‰Õ˜èY•ŒñÔàø€ôY•Œèéİ¥Ñ¡}…Á…¥Ñä àÄäÈ¤ì(€€€±•Ğ™¥ÉÍÑ}µÍ}Ñ¥µ•½ÕĞ€ôÕÉ…Ñ¥½¸èé™É½µ}Í•Ì Ô¤ì(€€€±•Ğ¹•áÑ}µÍ}Ñ¥µ•½ÕĞ€ôÕÉ…Ñ¥½¸èé™É½µ}µ¥±±¥Ì ÈÀÀ¤ì((€€€€½ÕÑ•Èè±½½Àì(€€€€€€€±•Ğ¹•áĞ€ôµ…Ñ Ñ¥µ•½ÕĞ (€€€€€€€€€€€¥˜‰Õ˜¹¥Í}•µÁÑä ¤ì(€€€€€€€€€€€€€€€™¥ÉÍÑ}µÍ}Ñ¥µ•½ÕĞ(€€€€€€€€€€€ô•±Í”ì(€€€€€€€€€€€€€€€¹•áÑ}µÍ}Ñ¥µ•½ÕĞ(€€€€€€€€€€€ô°(€€€€€€€€€€€É••¥Ù•È¹¹•áĞ ¤°(€€€€€€€€¤(€€€€€€€€¹…İ…¥Ğ(€€€€€€€ì(€€€€€€€€€€€=¬¡M½µ”¡=¬¡5•ÍÍ…”èé	¥¹…É(data)))) => data,
             _ => break,
         };
-        buf.extend_from_slice(&next);
+        buf.extend_d›ÛWÜÛXÙJ	›™^
+NÂ‚ˆ]İ[Û[ˆHY‹›[Š
+NÂ‚ˆËÈ“TÔÎˆ:i¥¹keú" ˆˆYˆİ[Û[ˆHNH	‰ˆY–ÌHOHÂˆYˆ]ÛÛYJ
+ÜİÜÛÛœİ[YY
+JHH\œÙWİ›\Ü×Ü™\]Y\İ
+	˜VbÂg7FFRæ6öæf”µuid) {
+                let rest = aY–ØÛÛ7VÖVBâåÒÑ½}Ù•Œ ¤ì(€€€€€€€€€€€€€€€ÁÉ¥´ln!("DEBUG - VLESS auth OK, target={}:ßH‹ÜİÜ
+NÂˆ]ÜÈHÙ[™\‹œ™][š]J™XÙZ]™\ŠK[Ü˜\
 
-        let total_len = buf.len();
-
-        // VLESS: é¦–å­—èŠ‚ 0
-        if total_len >= 19 && buf[0] == 0 {
-            if let Some((host, port, consumed)) = parse_vless_request(&buf, &state.config.uuid) {
+NÂˆ™[^WİÜ
+ÜËÜİÜBÂg&W7B’æv—C°¢&WGW&ã°¢Ğ¢Ğ ¢òòdÔU53¢šinZÙ~ˆ¨"¢–bF÷FÅöÆVâãÒ#R°¢–bÆWB6öÖR‚††÷7BÂ÷°½³umed)) = parse_vmess_request(&buf, &state.config.uuid) {
                 let rest = buf[consumed..].to_vec();
-                println!("DEBUG - VLESS auth OK, target={}:{}", host, port);
-                let ws = sender.reunite(receiver).unwrap();
-                relay_tcp(ws, host, port, &rest).await;
-                return;
-            }
-        }
-
-        // VMESS: é¦–å­—èŠ‚ 1
-        if total_len >= 25 {
-            if let Some((host, port, consumed)) = parse_vmess_request(&buf, &state.config.uuid) {
+                println!("DEBUG - VMESS auth OK, tarY]^ßNßH‹ÜİÜ
+NÂˆ]ÜÈHÙ[™\‹œ™][š]J™XÙZ]™\ŠK[w&‚“°¢&VÆ•÷F7‡w2Â†÷7BÂ÷'BÂI•ÍĞ¤¹…İ…¥Ğì(€€€€€€€€€€€€€€€É•ÑÕÉ¸ì(€€€€€€€€€€€ô(€€€€€€€ô((€€€€€€€€¼¼QÉ½©…¸è€ÔØƒ–¶_¢*¡•à¡…Í (€€€€€€€¥˜Ñ½Ñ…±}±•¸€øô€Ôàì(€€€€€€€€€€€¥˜±•ĞM½µ” ¡¡½ÍĞ°Á½ÉĞ°½¹ÍÕµ•¤¤€ôÁ…ÉÍ•}ÑÉ½©…¹}É•ÅÕ•ÍĞ ™‰Õ˜°€“tate.config.uuid) {
                 let rest = buf[consumed..].to_vec();
-                println!("DEBUG - VMESS auth OK, target={}:{}", host, port);
-                let ws = sender.reunite(receiver).unwrap();
-                relay_tcp(ws, host, port, &rest).await;
-                return;
-            }
-        }
-
-        // Trojan: 56 å­—èŠ‚ hex hash
-        if total_len >= 58 {
-            if let Some((host, port, consumed)) = parse_trojan_request(&buf, &state.config.uuid) {
-                let rest = buf[consumed..].to_vec();
-                println!("DEBUG - Trojan auth OK, target={}:{}", host, port);
-                let ws = sender.reunite(receiver).unwrap();
-                relay_tcp(ws, host, port, &rest).await;
-                return;
-            }
-        }
-
-        // Shadowsocks: é¦–å­—èŠ‚ 1/3/4ï¼ˆä»…å½“ä»¥ä¸Šéƒ½ä¸åŒ¹é…æ—¶ï¼‰
-        if !buf.is_empty() && [1u8, 3, 4].contains(&buf[0]) {
-            if let Some((host, port, consumed)) = parse_shadowsocks_request(&buf) {
-                let rest = buf[consumed..].to_vec();
-                println!("DEBUG - SS target={}:{}", host, port);
-                let ws = sender.reunite(receiver).unwrap();
-                relay_tcp(ws, host, port, &rest).await;
+                println!("DEBUG - Trojan auth OK, tarY]^ßNßH‹ÜİÜ
+NÂˆ]ÜÈHÙ[™\‹œ™][š]J™XÙZ]™\ŠK[w&‚“°¢&VÆ•÷F7‡w2Â†÷7BÂ÷'BÂI•ÍĞ¤¹…İ…¥Ğì(€€€€€€€€€€€€€€€É•ÑÕÉ¸ì(€€€€€€€€€€€ô(€€€€€€€ô((€€€€€€€€¼¼M¡…‘½İÍ½­Ìèƒ¦š[–¶_¢*€Ä¼Ì¼Ó¾ò#’î–öO’î—’â+¦÷’â7–2ç¦7š^Û¾ò$(€€€€€€€¥˜€…‰Õ˜¹¥Í}•µÁÑä ¤€˜˜lÅÔà°€Ì°€Ñt¹½´ains(&buf[0]) {
+            if let Some((host, poqÛÛ7VÖVB’’Ò'6U÷6†F÷w6ö6·5÷&WVW7B‚f'Vb’°¢ÆWB&W7BÒ™m½³umed..]-×İ™XÊ
+NÂˆš[FÆâ‚$DT%TrÒ52F&vWC×·Ó­ôˆ°¡½ÍĞ°Á½ÉĞ¤ì(€€€€€€€€€€€€€€€±•ĞİÌ€ôÍ•¹‘•È¹É•Õ¹¥Ñ”¡É••¥Ù•È¤¹Õ¹İÉ…À ¤ì(€€€€€€€€€€€€€€€É•±…å}ÑÀ¡İÌ°¡½ÍĞ°Á½Ä, &rest).await;
                 return;
             }
         }
 
         if total_len >= 32768 {
-            println!("DEBUG - WS payload too large, aborting");
-            break 'outer;
-        }
-    }
-
-    // æœ€ç»ˆåˆ¤å®š
-    if !buf.is_empty() {
-        let total_len = buf.len();
-        if total_len >= 19 && buf[0] == 0 {
-            if let Some((host, port, consumed)) = parse_vless_request(&buf, &state.config.uuid) {
-                let rest = buf[consumed..].to_vec();
-                println!("DEBUG - VLESS auth OK, target={}:{}", host, port);
-                let ws = sender.reunite(receiver).unwrap();
-                relay_tcp(ws, host, port, &rest).await;
+            primˆJ‘P•QÈHÔÈ^[ØYÛÈ\™ÙKX›Ü[’"“°¢'&V²v÷WFW#°¢Ğ¢Ğ ¢òòiÈ{¸XŠNZé ¢–b˜¹¥Í}•µÁÑä ¤ì(€€€€€€€±•ĞÑ½Ñ…±}±•¸€ô‰Õ˜¹±•¸ ¤ì(€€€€€€€¥˜Ñ½Ñ…±}±•¸€øô€Ää€˜˜‰Õ™lÁt€ôô€Àì(€€€€€€€€€€€¥˜±•ĞM½µ” ¡¡½ÍĞ°Á½Ä, colİ[YY
+JHH\œÙWİ›\Ü×Ü™\]Y\İ
+	˜Y‹	œİ]K˜ÛÛ™šYË]ZY
+HÂˆ]™\İHY–ØÛÛœİ[YY‹—K×İ™XÊ
+NÂˆš[ˆJ‘P•QÈH“TÔÈ]]ÒË\–WC×·Ó§·Ò"Â†÷7BÂ÷'B“°¢ÆWBw2Ò6VæFW"ç&WVæ—FR‡&V6V—fW"’çVİÉ…À ¤ì(€€€€€€€€€€€€€€€É•±…å}ÑÀ¡İÌ°¡½ÍĞ°Á½ÉĞ°€’est).await;
                 return;
             }
         }
         if total_len >= 25 {
-            if let Some((host, port, consumed)) = parse_vmess_request(&buf, &state.config.uuid) {
-                let rest = buf[consumed..].to_vec();
-                println!("DEBUG - VMESS auth OK, target={}:{}", host, port);
+            if let Some((host, port, consumed)) = parse_vmess_request(&aY‹	œİ]K˜ÛÛ™šRÕÕ¥¤ì(€€€€€€€€€€€€€€€±•ĞÉ•ÍĞ€ô…f[colİ[YY‹—KFõ÷fV2‚“°¢&–Ñ±¸„ ‰	U€´Y5ML…ÕÑ =,°Ñ…É•Ğõíôë}", host, port);
                 let ws = sender.reunite(receiver).unwrap();
-                relay_tcp(ws, host, port, &rest).await;
+                relay_tcp(ws, host, poq	œ™\İ
+K˜]ØZ]Âˆ™]\›ÂˆBˆBˆYˆİ[Û[ˆHNÂˆYˆ]ÛÛYJ
+ÜİÜÛÛœİ[YY
+JHH\6U÷G&ö¦å÷&WVW7B‚f'VbÂg7FFRæ6öæf–rçWV–B’°¢ÆWB&W7BÒ'Ve¶6öç7VÖVBâåÒçFõ÷fV2‚“°¢&–çFÆâ‚$DT%TrÒG&ö¦âWF‚ô²ÂF&vWC×·Ó­ôˆ°¡½ÍĞ°Á½ÉĞ¤ì(€€€€€€€€€€€€€€€±•ĞİÌ€ôÍ•¹‘•È¹É•Õ¹¥Ñ”¡É••¥Ù•È¤¹Õ¹İÉ…À ¤ì(€€€€€€€€€€€€€€€É•±…å}ÑÀ¡İÌ°¡½ÍĞ°Á½Ä, &rest).await;
                 return;
             }
         }
-        if total_len >= 58 {
-            if let Some((host, port, consumed)) = parse_trojan_request(&buf, &state.config.uuid) {
-                let rest = buf[consumed..].to_vec();
-                println!("DEBUG - Trojan auth OK, target={}:{}", host, port);
-                let ws = sender.reunite(receiver).unwrap();
-                relay_tcp(ws, host, port, &rest).await;
-                return;
-            }
-        }
-        if !buf.is_empty() && [1u8, 3, 4].contains(&buf[0]) {
-            if let Some((host, port, consumed)) = parse_shadowsocks_request(&buf) {
-                let rest = buf[consumed..].to_vec();
-                println!("DEBUG - SS target={}:{}", host, port);
-                let ws = sender.reunite(receiver).unwrap();
-                relay_tcp(ws, host, port, &rest).await;
-                return;
-            }
-        }
-    }
+        if !aY‹š\×Ù[\J
+H	‰ˆÌ]NËK˜ÛÛZ[2‚f'Ve³Ò’°¢–bÆWB6öÖR‚††÷7BÂ÷'BÂ6öç7VÖVB’’Ò•}Í¡…‘½İÍ½­Í}É•ÅÕ•ÍĞ ™‰Õ˜¤ì(€€€€€€€€€€€€€€€±•ĞÉ•ÍĞ€ô‰Õ™m½¹ÍÕµ•¸¹t¹Ñ½}Ù•Œ ¤ì(€€€€€€€€€€€€€€€ÁÉ¥¹Ñ±¸„ ‰	U€´MLÑ…Éet={}:{}", host, port);
+                let ws = sender.reunite(receiver).umÜ˜\
 
-    println!(
-        "DEBUG - Unknown protocol, head={:?}",
-        String::from_utf8_lossy(&buf.iter().take(60).copied().collect::<Vec<u8>>())
-    );
-}
+NÂˆ™[^WİÜ
+ÜËÜİÜ	&W7B’æv—C°¢&WGW&ã°¢Ğ¢Ğ¢Ğ ¢&–çFÆâ€¢$DT%TrÒVæ¶æ÷vâ&÷Fö6öÂÂ†VC×³£÷Ò"À¢7G&–äèé™É½µ}ÕÑ˜á}±½ÍÍä ™‰Õ˜¹¥Ñ•È ¤¹Ñ…­” ØÀ¤¹½Á¥• ¤¹½±±•ĞèèñY•ŒñÔàøø ¤¤(€€€€¤ì)ô()…Íå¹Œ™¸İÍ}¡…¹‘±•È (€€€İÌè]•‰M½­•ÑUÁÉ…‘”°(€€€MÑ…Ñ”¡ÍÑ…Ñ”¤èMÑ…Ñ”ñÉŒñÁÁMÑ…Ñ”øø°(€€€ÕÉ¤èUÉ¤°(¤€´øI•ÍÁ½¹Í”ì(€€€±•ĞÁ…Ñ €ôÕÉ¤¹Á…Ñ  ¤ì(€€€¥˜€…Á…Ñ ¹½¹Ñ…¥³($İ]K˜ÛÛ™šYËÜ×Ü]
+HÂˆ™]\›ˆ
+^[Nš”İ]\ĞÛÙN““ÕÑ“ÕS‘“›İ›İ[™ˆŠKš[×Ü™\ÜÛœÙJ
+NÂˆBˆÜË›Û—İ\Ü˜YJ[İ™HÛØÚÙ][™WÜÛØÚÙ]
+ÛØÚÙ]İ]JJBŸB‚‹ËÈOOOOOOOOOOOOOOOOOOOH[™\ˆOOOOOOOOOOOOOOOOOOOB‚˜\Ş[˜È›ˆÚ[™\Šİ]Jİ]JNˆİ]O\˜Ï\İ]O‹\šNˆ\šJHOˆ[\[Fõ&W7öç6R°¢ÆWBF‚ÒW&’çF‚‚“° ¢òòKÊ®Š8^šinšP¢–bF‚ÓÒ"ò"ÇÂF‚ÓÒ"ö–æFW‚æ‡FÖÂ"°¢–bÆWBö²†6öçFVçB’ÒFö¶–ó£¦Lèâead_to_strinJš[™^š[ŠK˜]ØZ]Âˆ™]\›ˆ[
+ÛÛ[
+Kš[Fõ÷&W7öÍ” ¤ì(€€€€€€€ô(€€€€€€€É•ÑÕÉ¸!Ñµ°¡-}!Q50¤¹¥¹Ñ½}É•ÍÁ½¹Í” ¤ì(€€€ô((€€€€¼¼ƒ¢º‹¦bš:—–>Œ(€€€¥˜Á…Ñ €ôô™½Éµ…Ğ„ ˆ½íôˆ°ÍÑ…Ñ”¹½¹™¥œ¹ÍÕ‰}Á…Ñ ¤ì(€€€€€€€±•Ğ¥ÍÀ€ô•Ñ}¥ÍÀ ¤¹…İ…¥Ğì(€€€€€€€±•ĞÁÕ‰}¥À€ôet_public_ip(&state.config).await;
 
-async fn ws_handler(
-    ws: WebSocketUpgrade,
-    State(state): State<Arc<AppState>>,
-    uri: Uri,
-) -> Response {
-    let path = uri.path();
-    if !path.contains(&state.config.ws_path) {
-        return (axum::http::StatusCode::NOT_FOUND, "Not Found\n").into_response();
-    }
-    ws.on_upgrade(move |socket| handle_socket(socket, state))
-}
-
-// ==================== HTTP Handler ====================
-
-async fn http_handler(State(state): State<Arc<AppState>>, uri: Uri) -> impl IntoResponse {
-    let path = uri.path();
-
-    // ä¼ªè£…é¦–é¡µ
-    if path == "/" || path == "/index.html" {
-        if let Ok(content) = tokio::fs::read_to_string("index.html").await {
-            return Html(content).into_response();
-        }
-        return Html(FAKE_HTML).into_response();
-    }
-
-    // è®¢é˜…æ¥å£
-    if path == format!("/{}", state.config.sub_path) {
-        let isp = get_isp().await;
-        let pub_ip = get_public_ip(&state.config).await;
-
-        // æœ‰åŸŸå â†’ tls + 443ï¼›æ— åŸŸå â†’ none + å®é™…ç«¯å£
-        let (domain, tls_param, port) = if !state.config.domain.is_empty()
-            && state.config.domain != "your-domain.com"
-        {
-            (
-                state.config.domain.clone(),
-                "tls",
-                443u16,
-            )
-        } else {
-            (pub_ip, "none", state.config.port)
-        };
-
-        let name_part = if state.config.name.is_empty() {
-            isp
-        } else {
-            format!("{}-{}", state.config.name, isp)
-        };
-
-        let ss_tls_param = if tls_param == "tls" { "tls;" } else { "" };
-
-        // VLESS WS
-        let vless_url = format!(
-            "vless://{}@{}:{}?encryption=none&security={}&sni={}&fp=chrome&alpn=http%2F1.1&type=ws&host={}&path=%2F{}#{}",
-            state.config.uuid, domain, port, tls_param, domain, domain, state.config.ws_path, name_part
-        );
-
-        // Trojan WS
-        let trojan_url = format!(
-            "trojan://{}@{}:{}?security={}&sni={}&fp=chrome&type=ws&host={}&path=%2F{}#{}",
-            state.config.uuid, domain, port, tls_param, domain, domain, state.config.ws_path, name_part
+        // æ"^–B4ƒŠHÑ±Ì€¬€ĞĞÏ¾òoš^ƒ–å â†’ none + å®ºfayêëùcèÂˆ]
+ÛXZ[‹×Ü\˜[KÜB’Ò–b7FFRæ6öæf–ræFöÖ–âæ—5öV×G’‚¢bb7FFRæ6öæf–ræFöÖ–âÒ'–÷W"ÖFöÖ–âæ6öÒ ¢°¢€¢7FFRæ6öæf–ræFöÖ–âæ6ÆöæR‚’À¢'FÇ2"À¢CC7SbÀ¢¢ÒVÇ6R°¢‡V%ö—Â&æöæR"Â7FFRæ6öæf”°oq
+BˆNÂ‚ˆ]˜[YWÜ\HYˆİ]K˜ÛÛ™šYË›˜[YKš\×Ù[\J
+HÂˆ\ÜˆH[ÙHÂˆ›Ü›X]JßK^ßH‹İ]K˜ÛÛ™šYË›˜[YK\Ü
+BˆNÂ‚ˆ]Ü×İ×Ü\˜[HHYˆ×Ü\˜[HOHÈˆÈÎÈˆH[ÙHÈˆˆNÂ‚ˆËÈ“TÔÈÔÂˆ]›\Ü×İ\›H›Ü›X]Jˆ›\ÜÎ‹ËŞßPßNßOÙ[˜Ü\[Û[›Û™IœÙXİ\š]O^ßIœÛšO^ßI™œXÚ›ÛYI˜[Z	L‘ŒKŒI\O]ÜÉšÜİ^ßIFƒÒS$g·Ò7·Ò"À¢7FFRæ6öæf–rçWV–BÂFöÖ–âÂ÷'BÂFÇ5÷&ÒÂFöÖ–âÂFöÖ–âÂ7FFRæ6öæf–rçw5÷F‚ÂæÖU÷'@¢“° ¢òòG&ö¦âu0¢ÆWBG&ö¦å÷W&ÂÒf÷&ÖB€¢'G&ö¦ã¢ò÷·Ô·Ó§·Ó÷6V7W&—G“×·Òg6æ“×·ÒfgÖ6‡&öÖRgG—S×w2f†÷7C×·ÒgFƒÒS$g·Ò7·Ò"À¢7FFRæ6öæf–rçWV–BÂFöÖ–âÂ÷°Ñ±Í}Á…É…´°‘½µ…¥¸°‘½µ…¥¸°ÍÑ…Ñ”¹½¹™¥œ¹İÍ}Á…Ñ °¹…µ•}Á…Ä
         );
 
         // Shadowsocks
         let ss_method_password = BASE64.encode(format!("none:{}", state.config.uuid));
         let ss_url = format!(
-            "ss://{}@{}:{}?plugin=v2ray-plugin;mode%3Dwebsocket;host%3D{};path%3D%2F{};{}sni%3D{};skip-cert-verify%3Dtrue;mux%3D0#{}",
-            ss_method_password, domain, port, domain, state.config.ws_path, ss_tls_param, domain, name_part
-        );
-
-        // VMESS WS
-        let vmess_json = serde_json::json!({
-            "v": "2",
-            "ps": name_part,
+            "ss://{}@{}:{}?pluZ[]Œœ˜^K\YÚ[Û[ÙILÑÙXœÛØÚÙ]ÚÜİ	LÑßNÜ]	LÑ	L‘ßNŞß\ÛšILÑßNÜÚÚ\XÙ\]™\šY’S4GG”íµÕà”ÍÀíôˆ°(€€€€€€€€€€€ÍÍ}µ•Ñ¡½‘}Á…ÍÍİ½É°‘½µ…¥¸°Á½ÉĞ°‘½µ…¥¸°ÍÑ…Ñ”¹½¹™¥œ¹İÍ}Á…Ñ °ÍÍ}Ñ±Í}Á…É…´°‘½µ…¥¸°¹…µ•}Á…ÉĞ(€€€€€€€€¤ì((€€€€€€€€¼¼Y5ML]L(€€€€€€€±•ĞÙµ•ÍÍ}©Í½¸€ôÍ•É‘•}©Í½¸èé©Í½¸„¡ì(€€€€€€€€€€€€‰Øˆè€ˆÈˆ°(€€€€€€€€€€€€‰ÁÌˆè¹…µ•}Á…Ä,
             "add": &domain,
-            "port": port.to_string(),
-            "id": &state.config.uuid,
-            "aid": "0",
-            "scy": "auto",
-            "net": "ws",
-            "type": "none",
-            "host": &domain,
-            "path": format!("/{}", state.config.ws_path),
-            "tls": tls_param,
-            "sni": &domain
-        });
-        let vmess_url = format!("vmess://{}", BASE64.encode(vmess_json.to_string()));
-
-        let node_list = vec![vless_url, trojan_url, ss_url, vmess_url];
-        let subscription = node_list.join("\n");
-
-        return BASE64.encode(subscription).into_response();
+            "port": poq×Üİš[’‚’À¢&–B#¢g7FFRæ6öæf–rçWV–BÀ¢&–B#¢#"À¢äˆè€‰…ÕÑ¼ˆ°(€€€€€€€€€€€€‰¹•Ğˆè€‰İÌˆ°(€€€€€€€€€€€€‰ÑåÁ”ˆè€‰¹½¹”ˆ°(€€€€€€€€€€€€‰¡½ÍĞˆè€™‘½µ…¥¸°(€€€€€€€€€€€€‰Á…Ñ ˆè™½Éµ…Ğ„ ˆ½íôˆ°ÍÑ…Ñ”¹½¹™¥-Ü×Ü]
+KˆÈˆ×Ü\˜[KˆœÛšHˆ	™ÛXZ[‚ˆJNÂˆ]›Y\Ü×İ\›H›Ü›X]J›Y\ÜÎ‹ËŞßH‹TÑM™[˜ÛÙJ›Y\Ü×ÚœÛÛ‹Fõ÷7G&–ær‚’’“° ¢ÆWBæöFUöÆ—7BÒfV2·fÆW75÷W&ÂÂG&ö¦å÷W&ÂÂ75÷W&ÂÂfÖW75÷W&ÅÓ°¢ÆWB7V'67&—F–öâÒæöFUöÆ—7Bæ¦ö–â‚%Æâ"“° ¢&WGW&â$4ScBæVæ6öFR‡7V'67&—F–öâ’æ–Ñ½}É•ÍÁ½³e();
     }
 
-    (axum::http::StatusCode::NOT_FOUND, "Not Found\n").into_response()
-}
-
-// ==================== Main ====================
-
-#[tokio::main]
-async fn main() {
-    let config = Config::from_env();
-
-    if config.debug {
-        let subscriber = FmtSubscriber::builder().with_max_level(Level::DEBUG).finish();
-        tracing::subscriber::set_global_default(subscriber).ok();
-    } else {
-        let subscriber = FmtSubscriber::builder()
-            .with_max_level(LevelFilter::OFF)
-            .finish();
-        tracing::subscriber::set_global_default(subscriber).ok();
+    (axum::http::StatusCode::NOT_FOUND, "Not Found\n").into_response()B‚‹ËÈOOOOOOOOOOOOOOOOOOOHXZ[ˆOOOOOOOOOOOOOOOOOOOB‚ˆÖİÚÚ[Î›XZ[—B˜\Ş[˜È›ˆXZ[Š
+HÂˆ]ÛÛ™šRÒ6öæf”èé™É½µ}•¹Ø ¤ì((€€€¥˜½¹™¥œ¹‘•‰Õœì(€€€€€€€±•ĞÍÕƒcriber = FmtSubscriber::builder().with_max_level(Level::DEBUG).finish();
+        tracinNœİXœØÜšX™\œÙ]ÙÛØ˜[ÙY˜][
+İXœØÜšX™\ŠK›ÚÊ
+NÂˆH[ÙHÂˆ]İX67&–&W"Òf×E7V'67&–&W#£¦'V–ÆFW"‚¢İ¥Ñ¡}µ…á}±•Ù•°¡1•Ù•±¥±Ñ•Èèé=¤(€€€€€€€€€€€€¹™¥¹¥Í  ¤ì(€€€€€€€ÑÉ…¥¹::subscriber::set_global_default(subscriber).ok();
     }
 
-    // è‡ªåŠ¨æ£€æµ‹å¯ç”¨ç«¯å£
-    let mut actual_port = config.port;
-    if !is_port_available(actual_port) {
-        if let Some(p) = find_available_port(actual_port + 1) {
-            actual_port = p;
-            println!("INFO - Port {} unavailable, using {}", config.port, actual_port);
-        } else {
-            println!("ERROR - No available ports found");
-            std::process::exit(1);
-        }
-    }
-
-    let state = Arc::new(AppState { config });
-
-    // æ¢æµ‹å…¬ç½‘ IP
-    let pub_ip = get_public_ip(&state.config).await;
-    println!("INFO - Public address: {}", pub_ip);
-    println!("INFO - Listening port: {}", actual_port);
-    println!("INFO - WS path: /{}", state.config.ws_path);
-    println!("INFO - Subscription: /{}", state.config.sub_path);
-
-    let app = Router::new()
-        .route("/", get(http_handler))
-        .route(&format!("/{}", state.config.sub_path), get(http_handler))
+    // è‡ªåŠ¨æ£€æµ‹å¯å*:ºşXú0¢ÆWB×WB7GVÅ÷÷€ô½¹™¥œ¹Á½ÉĞì(€€€¥˜€…¥Í}Á½ÉÑ}…Ù…¥±…‰±”¡…ÑÕ…±}Á½ÉĞ¤ì(€€€€€€€¥˜±•ĞM½µ”¡À¤€ô™¥¹‘}…Ù…¥±…‰±•}Á½ÉĞ¡…ÑÕ…±}Á½ÉĞ€¬€Ä¤ì(€€€€€€€€€€€…ÑÕ…±}Á½Ä = p;
+            println!("INFO - PoqßH[˜]˜Z[X›K\Ú[’·Ò"Â6öæf”°oqXİX[ÜÜ
+NÂˆH[ÙHÂˆš[ˆJ‘T”“ÔˆH›È]˜Z[X›HÜÈ›İ[™ŠNÂˆİœ›ØÙ\ÜÎ™^]
+JNÂˆBˆB‚ˆ]İ]HH\˜Î›™]Ê\İ]HÈÛÛ™šYÈJNÂ‚ˆËÈ9£¨¹­bùak;Ù• ¢ÆWBV%ö—Ò•Ñ}ÁÕ‰±¥}¥À ™ÍÑ…Ñ”¹½¹™¥œ¤¹…İ…¥Ğì(€€€ÁÉ¥´ln!("INFO - Public address: {}", pub_ip);
+    primˆJ’S‘“ÈH\İ[š[™ÈÜˆßH‹XİX[ÜÜ
+NÂˆš[ˆJ’S‘“ÈHÔÈ]ˆŞßH‹İ]K˜ÛÛ™šYËÜ×Ü]
+NÂˆš[ˆJ’S‘“ÈHİXœØÜš\[ÛˆŞßH‹İ]K˜ÛÛ™šYËœİX—Ü]
+NÂ‚ˆ]\H›İ]\›™]Ê
+Bˆ&÷WFR‚"ò"ÂvWB†‡GGö†æFÆW"’¢É½ÕÑ” ™™½Éµ…Ğ„ ˆ½íôˆ°ÍÑ…Ñ”¹½¹™¥œ¹ÍÕ‰}Á…Ñ ¤°et(http_handler))
         .route(&format!("/{}", state.config.ws_path), get(ws_handler))
         .with_state(state.clone());
 
     // åŒæ ˆç»‘å®šï¼ˆIPv4 + IPv6ï¼‰
-    let listener = match tokio::net::TcpListener::bind(format!("[::]:{}", actual_port)).await {
-        Ok(l) => {
-            println!("INFO - Server on [::]:{} (dual-stack)", actual_port);
+    let listener = match tokio::net::TcpListener::bind(format!("[::]:ßH‹XİX[ÜÜB’’æv—B°¢ö²†Â’Óâ°¢&–çFÆâ‚$”ädòÒ6W•È½¸lèétë} (dual-stack)", actual_port);
             l
         }
-        Err(e) => {
-            println!("WARN - IPv6 bind failed ({}), fallback to IPv4", e);
-            let addr = format!("0.0.0.0:{}", actual_port)
-                .parse::<std::net::SocketAddr>()
-                .unwrap();
-            tokio::net::TcpListener::bind(addr)
-                .await
-                .expect("bind failed")
-        }
-    };
+        EpŠJHOˆÂˆš[ˆJ•ĞT“ˆHTˆš[™˜Z[Y
+ßJK˜[˜XÚÈÈT‹JNÂˆ]YˆH›Ü›X]JŒŒŒŒßH‹XİX[ÜÜ
+Bˆœ\œÙNİ›™]”ÛØÚÙ]YŠ
+Bˆ[Ü˜\
 
-    // ä¼˜é›…é€€å‡º
-    let serve_handle = axum::serve(listener, app);
-    tokio::pin!(serve_handle);
-
-    tokio::select! {
-        _ = &mut serve_handle => {
-            println!("INFO - Server stopped");
-        }
-        _ = tokio::signal::ctrl_c() => {
-            println!("INFO - Received Ctrl-C, shutting down...");
-        }
-    }
+NÂˆÚÚ[Î›™]•Ü\İ[™\˜š[™
+YŠBˆ˜]ØZ]ˆ™^Xİ
+˜š[™˜Z[YŠBˆBˆNÂ‚ˆËÈ9/&:fáz` 9aî»ï&İ›PÈ9¥í¹alúeëyˆŞXª¢‡VÓ£•Æe(listener, app)
+        -Ú]ÙÜ˜XÙY[ÜÚ]İÛŠ\Ş[˜ÈÂˆÚÚ[ÎœÚVæÃ£¦7G&Åö2‚¢æv—@¢æö²‚“°¢&–Ñ±¸„ ‰%9<€´I••¥Ù•ÑÉ°µ°Í¡ÕÑÑ¥¹ down...");
+        })
+        .await
+        .ok();
 }

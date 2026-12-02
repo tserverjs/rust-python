@@ -504,42 +504,66 @@ async fn relay_tcp(ws: WebSocket, host: String, port: u16, rest_data: &[u8]) {
     }
 
     let (mut tcp_read, mut tcp_write) = tcp.split();
-    let (sender, mut receiver) = ws.split();
+    let (mut sender, mut receiver) = ws.split();
 
-    let ws_to_tcp = async {
-        while let Ok(Some(Ok(msg))) = timeout(Duration::from_secs(300), receiver.next()).await {
-            match msg {
-                Message::Binary(data) => {
-                    if tcp_write.write_all(&data).await.is_err() {
-                        break;
-                    }
+    // 用 mpsc 通道安全共享 sender，避免两个 async block 同时持有
+    let (tx, mut rx) = tokio::sync::mpsc::channel::<Message>(32);
+
+    let ws_to_tcp = async move {
+        // 回包 task：从通道取出消息，发给 WebSocket
+        let reply = async {
+            while let Some(msg) = rx.recv().await {
+                if sender.send(msg).await.is_err() {
+                    break;
                 }
-                Message::Text(data) => {
-                    if tcp_write.write_all(data.as_bytes()).await.is_err() {
-                        break;
-                    }
-                }
-                Message::Ping(data) => {
-                    let _ = sender.send(Message::Pong(data)).await;
-                }
-                Message::Pong(_) => {}
-                Message::Close(_) => break,
             }
-        }
-        let _ = tcp_write.shutdown().await;
+        };
+
+        // 转发 task：从 WebSocket 读，写 TCP
+        let forward = async {
+            while let Ok(Some(Ok(msg))) =
+                timeout(Duration::from_secs(300), receiver.next()).await
+            {
+                match msg {
+                    Message::Binary(data) => {
+                        if tcp_write.write_all(&data).await.is_err() {
+                            break;
+                        }
+                    }
+                    Message::Text(data) => {
+                        if tcp_write.write_all(data.as_bytes()).await.is_err() {
+                            break;
+                        }
+                    }
+                    Message::Ping(data) => {
+                        let _ = tx.send(Message::Pong(data)).await;
+                    }
+                    Message::Pong(_) => {}
+                    Message::Close(_) => break,
+                }
+            }
+            let _ = tcp_write.shutdown().await;
+        };
+
+        // 等 forward 结束后再 flush reply
+        let _ = forward.await;
+        let _ = tx.send(Message::Close(Some(
+            axum::extract::ws::CloseFrame {
+                code: axum::extract::ws::CloseCode::from(1011u16),
+                reason: "tcp-closed".into(),
+            },
+        ))).await;
+        drop(tx);
+        let _ = reply.await;
     };
 
-    let tcp_to_ws = async {
+    let tcp_to_ws = async move {
         let mut buf = vec![0u8; 65536];
         loop {
             match tcp_read.read(&mut buf).await {
                 Ok(0) => break,
                 Ok(n) => {
-                    if sender
-                        .send(Message::Binary(buf[..n].to_vec()))
-                        .await
-                        .is_err()
-                    {
+                    if tx.send(Message::Binary(buf[..n].to_vec())).await.is_err() {
                         break;
                     }
                 }
@@ -549,12 +573,6 @@ async fn relay_tcp(ws: WebSocket, host: String, port: u16, rest_data: &[u8]) {
                 }
             }
         }
-        let _ = sender
-            .send(Message::Close(Some(axum::extract::ws::CloseFrame {
-                code: axum::extract::ws::CloseCode::from(1011u16),
-                reason: "tcp-closed".into(),
-            })))
-            .await;
     };
 
     let _ = tokio::join!(ws_to_tcp, tcp_to_ws);

@@ -551,7 +551,7 @@ async fn relay_tcp(ws: WebSocket, host: String, port: u16, rest_data: &[u8]) {
         }
         let _ = sender
             .send(Message::Close(Some(axum::extract::ws::CloseFrame {
-                code: axum::extract::ws::CloseCode::from(1011),
+                code: axum::extract::ws::CloseCode::from(1011u16),
                 reason: "tcp-closed".into(),
             })))
             .await;

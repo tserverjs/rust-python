@@ -508,6 +508,7 @@ async fn relay_tcp(ws: WebSocket, host: String, port: u16, rest_data: &[u8]) {
 
     // 用 mpsc 通道安全共享 sender，避免两个 async block 同时持有
     let (tx, mut rx) = tokio::sync::mpsc::channel::<Message>(32);
+    let tx2 = tx.clone();
 
     let ws_to_tcp = async move {
         // 回包 task：从通道取出消息，发给 WebSocket
@@ -563,7 +564,7 @@ async fn relay_tcp(ws: WebSocket, host: String, port: u16, rest_data: &[u8]) {
             match tcp_read.read(&mut buf).await {
                 Ok(0) => break,
                 Ok(n) => {
-                    if tx.send(Message::Binary(buf[..n].to_vec())).await.is_err() {
+                    if tx2.send(Message::Binary(buf[..n].to_vec())).await.is_err() {
                         break;
                     }
                 }

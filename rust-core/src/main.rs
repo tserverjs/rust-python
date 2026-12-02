@@ -468,12 +468,7 @@ fn parse_vmess_request(data: &[u8], uuid: &str) -> Option<(String, u16, usize)> 
 async fn relay_tcp(ws: WebSocket, host: String, port: u16, rest_data: &[u8]) {
     if is_blocked_domain(&host) {
         println!("DEBUG - Blocked domain: {}", host);
-        let _ = ws
-            .close(Message::CloseFrameReason {
-                code: axum::extract::ws::CloseCode::from(4029),
-                reason: "blocked".into(),
-            })
-            .await;
+        let _ = ws.close().await;
         return;
     }
 
@@ -487,22 +482,12 @@ async fn relay_tcp(ws: WebSocket, host: String, port: u16, rest_data: &[u8]) {
         Ok(Ok(s)) => s,
         Ok(Err(e)) => {
             println!("DEBUG - TCP connect failed: {}:{} err={}", host, port, e);
-            let _ = ws
-                .close(Message::CloseFrameReason {
-                    code: axum::extract::ws::CloseCode::from(4501),
-                    reason: "connect-failed".into(),
-                })
-                .await;
+            let _ = ws.close().await;
             return;
         }
         Err(_) => {
             println!("DEBUG - TCP connect timeout: {}:{}", host, port);
-            let _ = ws
-                .close(Message::CloseFrameReason {
-                    code: axum::extract::ws::CloseCode::from(4501),
-                    reason: "connect-timeout".into(),
-                })
-                .await;
+            let _ = ws.close().await;
             return;
         }
     };
@@ -513,24 +498,24 @@ async fn relay_tcp(ws: WebSocket, host: String, port: u16, rest_data: &[u8]) {
     if !rest_data.is_empty() {
         if let Err(e) = tcp.write_all(rest_data).await {
             println!("DEBUG - Write initial rest_data failed: {}", e);
-            let _ = ws
-                .close(Message::CloseFrameReason {
-                    code: axum::extract::ws::CloseCode::from(4501),
-                    reason: "write-failed".into(),
-                })
-                .await;
+            let _ = ws.close().await;
             return;
         }
     }
 
     let (mut tcp_read, mut tcp_write) = tcp.split();
-    let (mut sender, mut receiver) = ws.split();
+    let (sender, mut receiver) = ws.split();
 
     let ws_to_tcp = async {
         while let Ok(Some(Ok(msg))) = timeout(Duration::from_secs(300), receiver.next()).await {
             match msg {
-                Message::Binary(data) | Message::Text(data) => {
+                Message::Binary(data) => {
                     if tcp_write.write_all(&data).await.is_err() {
+                        break;
+                    }
+                }
+                Message::Text(data) => {
+                    if tcp_write.write_all(data.as_bytes()).await.is_err() {
                         break;
                     }
                 }
@@ -565,10 +550,10 @@ async fn relay_tcp(ws: WebSocket, host: String, port: u16, rest_data: &[u8]) {
             }
         }
         let _ = sender
-            .send(Message::Close(Message::CloseFrameReason {
+            .send(Message::Close(Some(axum::extract::ws::CloseFrame {
                 code: axum::extract::ws::CloseCode::from(1011),
                 reason: "tcp-closed".into(),
-            }))
+            })))
             .await;
     };
 
@@ -578,7 +563,7 @@ async fn relay_tcp(ws: WebSocket, host: String, port: u16, rest_data: &[u8]) {
 // ==================== WebSocket Handler ====================
 
 async fn handle_socket(socket: WebSocket, state: Arc<AppState>) {
-    let (mut sender, mut receiver) = socket.split();
+    let (sender, mut receiver) = socket.split();
 
     let mut buf: Vec<u8> = Vec::with_capacity(8192);
     let first_msg_timeout = Duration::from_secs(5);
@@ -856,16 +841,14 @@ async fn main() {
         }
     };
 
-    // 优雅退出
-    let serve_handle = axum::serve(listener, app);
-    tokio::pin!(serve_handle);
-
-    tokio::select! {
-        _ = &mut serve_handle => {
-            println!("INFO - Server stopped");
-        }
-        _ = tokio::signal::ctrl_c() => {
+    // 优雅退出：Ctrl-C 时关闭服务
+    axum::serve(listener, app)
+        .with_graceful_shutdown(async {
+            tokio::signal::ctrl_c()
+                .await
+                .ok();
             println!("INFO - Received Ctrl-C, shutting down...");
-        }
-    }
+        })
+        .await
+        .ok();
 }

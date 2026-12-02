@@ -24,6 +24,7 @@ cloudflared.log
 # OS
 .DS_Store
 Thumbs.db
+._*
 
 # Env
 .env

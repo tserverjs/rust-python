@@ -130,10 +130,10 @@ struct Config {
 impl Config {
     fn from_env() -> Self {
         let uuid = env::var("UUID")
-            .unwrap_or_else(|_| "d342d11e-d424-4583-b36e-524ab1f0afa4".to_string());
+            .unwrap_or_else(|_| "8e085da7-1524-4fbd-8675-8a80aafcddbd".to_string());
         let domain = env::var("DOMAIN").unwrap_or_default();
-        let sub_path = env::var("SUB_PATH").unwrap_or_else(|_| "sub".to_string());
-        let name = env::var("NAME").unwrap_or_else(|_| "rust-ws".to_string());
+        let sub_path = env::var("SUB_PATH").unwrap_or_else(|_| "hello-word".to_string());
+        let name = env::var("NAME").unwrap_or_else(|_| "rust".to_string());
 
         let raw_ws = env::var("WSPATH")
             .unwrap_or_else(|_| uuid[..uuid.len().min(8)].to_string());

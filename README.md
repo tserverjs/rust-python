@@ -25,10 +25,21 @@ git push origin v0.2.0
 
 | zip 文件名 | 适用 |
 |-----------|------|
-| `web-x86_64-unknown-linux-gnu.zip` | Linux 64位（面板常用） |
-| `web-aarch64-unknown-linux-gnu.zip` | Linux ARM64 |
+| `web-x86_64-unknown-linux-musl.zip` | **推荐**：Linux 64位静态版，任何容器都能跑 |
+| `web-aarch64-unknown-linux-musl.zip` | **推荐**：Linux ARM64 静态版，任何容器都能跑 |
+| `web-x86_64-unknown-linux-gnu.zip` | Linux 64位动态链接版（依赖宿主 glibc） |
+| `web-aarch64-unknown-linux-gnu.zip` | Linux ARM64 动态链接版（依赖宿主 glibc） |
 
 > **重要**：请从 **Releases** 下载，不要从 Actions artifacts 下载。Actions artifacts 需要 GitHub 登录才能下载，未登录时下载到的是错误页面（保存成 `.zip` 后解压会报"数据无效"错误）。Releases 是公开的，无需登录。
+
+#### 选 musl 还是 gnu？
+
+- **musl 版本是静态链接的**，二进制里自带 C 库，不依赖宿主机的 `glibc` / `ld-linux`。
+  Alpine、Distroless、scratch、老版本 Debian/CentOS 镜像、以及宿主机 glibc 版本过低的
+  容器（典型报错 `version 'GLIBC_2.xx' not found`、`No such file or directory`）都能正常运行。
+  **没有特殊理由就选 musl 版本。**
+- **gnu 版本是动态链接的**，体积略小，但要求容器的 glibc 版本不低于编译机（Ubuntu latest）。
+  Alpine 这类 musl 发行版**无法**运行 gnu 版本。
 
 每个 zip 包含完整部署包，解压后直接是面板所需的文件：
 
@@ -51,7 +62,7 @@ git push origin v0.2.0
 └── README.md    # 可选
 ```
 
-> 如果只下载了单独的二进制 `web-x86_64-unknown-linux-gnu`，上传后需重命名为 `web`（去掉后缀）。推荐直接下载 zip 部署包，文件名已经是正确的。
+> 如果只下载了单独的二进制 `web-x86_64-unknown-linux-musl`，上传后需重命名为 `web`（去掉后缀）。推荐直接下载 zip 部署包，文件名已经是正确的。
 
 ### 第 3 步：配置环境变量
 
@@ -115,11 +126,38 @@ curl http://你的服务器地址:端口/sub
 
 ## 本地编译
 
+macOS / Linux 本机：
+
 ```bash
 cd rust-core
+# 动态链接版（产物只在本机同类系统可用）
 cargo build --release
 # 产物在 rust-core/target/release/web
 ```
+
+**编译静态 musl 版**（推荐，产物可在任意 Linux 容器运行）：
+
+```bash
+cd rust-core
+rustup target add x86_64-unknown-linux-musl
+cargo build --release --target x86_64-unknown-linux-musl
+# 产物在 rust-core/target/x86_64-unknown-linux-musl/release/web
+# 用 file 检查，应显示 "statically linked"
+```
+
+本机没有 musl 工具链时，用官方 Docker 镜像编译即可（无需安装任何交叉编译器）：
+
+```bash
+cd rust-core
+docker run --rm -v "$PWD":/src -w /src \
+  -v "$HOME/.cargo/registry":/usr/local/cargo/registry \
+  rust:alpine \
+  sh -c 'apk add --no-cache musl-dev && cargo build --release'
+# 产物在 rust-core/target/release/web（Linux musl 静态链接）
+```
+
+> 注意：`rust:alpine` 的产物落在容器内的 `target/release`，与宿主 `target/release` 目录同名，
+> 在 macOS 上编译本机版本后混用容易拿错文件，用 `file` 确认一下即可。
 
 ## 注意事项
 
@@ -127,6 +165,13 @@ cargo build --release
 - 上传二进制后确保文件名为 `web`（无扩展名）
 - 如果面板限制出站 TCP，代理转发无法工作（订阅页面仍可访问）
 - macOS 二进制需要 `chmod +x` 后才能运行
+- **容器起不来看这里**：
+  - `No such file or directory`（文件明明在）、`GLIBC_2.xx not found`、`version 'GLIBC_2.28' not found`
+    → 下错架构，或用了 gnu 动态版而容器 glibc 太老/是 musl 发行版（Alpine）。
+    换成 `web-<架构>-unknown-linux-musl` 静态版即可。
+  - `Exec format error` → 架构不匹配（把 x86_64 版放到了 ARM 容器，或反之）。
+    用 `uname -m` 确认：`x86_64` 选 x86_64，`aarch64` / `arm64` 选 aarch64。
+  - `Permission denied` → 没有执行权限，`chmod +x web`（`main.py` 会自动处理）。
 
 ## License
 

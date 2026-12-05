@@ -17,10 +17,21 @@ jobs:
       fail-fast: false
       matrix:
         include:
+          # 静态 musl：自带 C 库，不依赖宿主 glibc / ld-linux，
+          # Alpine 等 musl 容器、以及 glibc 过老（GLIBC_2.xx not found）的容器都能跑 —— 推荐
+          - target: x86_64-unknown-linux-musl
+            asset: web-x86_64-unknown-linux-musl
+            cross: true
+          - target: aarch64-unknown-linux-musl
+            asset: web-aarch64-unknown-linux-musl
+            cross: true
+          # 保留原有的 glibc 动态链接版本，兼容习惯旧产物的场景
           - target: x86_64-unknown-linux-gnu
             asset: web-x86_64-unknown-linux-gnu
+            cross: false
           - target: aarch64-unknown-linux-gnu
             asset: web-aarch64-unknown-linux-gnu
+            cross: false
 
     steps:
       - uses: actions/checkout@v4
@@ -30,17 +41,76 @@ jobs:
         with:
           targets: ${{ matrix.target }}
 
-      - name: Install cross-compiler for aarch64
+      - name: Install cross-compiler (aarch64 gnu)
         if: matrix.target == 'aarch64-unknown-linux-gnu'
         run: |
           sudo apt-get update
           sudo apt-get install -y gcc-aarch64-linux-gnu
 
-      - name: Build
+      # musl 目标交给 cross：官方 Docker 镜像里自带 musl 工具链，
+      # ring 需要编译 C 代码，用镜像比手工装交叉编译器稳
+      - name: Install cross
+        if: matrix.cross
+        run: |
+          set -euo pipefail
+          mkdir -p "$HOME/.cargo/bin"
+          curl -sSLf \
+            https://github.com/cross-rs/cross/releases/download/v0.2.5/cross-x86_64-unknown-linux-gnu.tar.gz \
+            | tar -xz -C "$HOME/.cargo/bin"
+          cross --version
+
+      - name: Build (musl, static)
+        if: matrix.cross
+        working-directory: rust-core
+        run: cross build --locked --release --target ${{ matrix.target }}
+
+      - name: Build (gnu, dynamic)
+        if: ${{ !matrix.cross }}
         working-directory: rust-core
         env:
           CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER: aarch64-linux-gnu-gcc
-        run: cargo build --release --target ${{ matrix.target }}
+        run: cargo build --locked --release --target ${{ matrix.target }}
+
+      - name: Verify musl binary is statically linked
+        if: ${{ contains(matrix.target, 'musl') }}
+        env:
+          TARGET: ${{ matrix.target }}
+        run: |
+          set -euo pipefail
+          bin="rust-core/target/${TARGET}/release/web"
+          file "$bin"
+          # musl 版必须是静态链接：动态链接的 ELF 一定带 interpreter（/lib/ld-musl-*.so.1）
+          if file "$bin" | grep -qi "interpreter"; then
+            echo "ERROR - ${TARGET} 产物是动态链接，仍会依赖宿主 C 库" >&2
+            exit 1
+          fi
+          echo "OK - 静态链接，可跨容器运行"
+
+      # 真正在「只有 musl、没有 glibc」的容器里跑一次，确保不会一启动就报错
+      - name: Smoke test inside Alpine container (x86_64 musl)
+        if: matrix.target == 'x86_64-unknown-linux-musl'
+        env:
+          TARGET: ${{ matrix.target }}
+        run: |
+          set -euo pipefail
+          bin="$PWD/rust-core/target/${TARGET}/release/web"
+          chmod +x "$bin"
+          docker run -d --name smoke -p 18080:18080 -v "$bin:/web:ro" \
+            -e SERVER_PORT=18080 -e SUB_PATH=sub -e WSPATH=ws \
+            alpine:3.20 /web
+          for _ in $(seq 1 90); do
+            if curl -fsS --max-time 2 http://127.0.0.1:18080/sub >/dev/null 2>&1; then
+              echo "OK - 在 Alpine（musl）容器内启动并响应正常"
+              docker rm -f smoke >/dev/null
+              exit 0
+            fi
+            sleep 1
+          done
+          echo "---- 容器日志 ----" >&2
+          docker logs smoke >&2 || true
+          docker rm -f smoke >/dev/null || true
+          echo "ERROR - 在 Alpine 容器内启动失败" >&2
+          exit 1
 
       - name: Package
         env:

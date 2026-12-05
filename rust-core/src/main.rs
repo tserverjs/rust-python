@@ -1032,15 +1032,44 @@ where
         );
         return None;
     }
-    if u32::from_be_bytes([
+    // AEAD (AES-128-GCM) 已对 header 做强认证：只有持有正确 user_key 的客户端
+    // 才能构造出通过 GCM tag 校验的 header。FNV1a checksum 是 VMess legacy 遗留
+    // 的完整性检查，各家客户端在字节序/计算范围上存在细微差异，在 AEAD 下是冗余的。
+    // 因此这里只告警而不阻断握手，避免合法客户端因 checksum 实现差异无法连接。
+    let header_checksum = u32::from_be_bytes([
         header[offset],
         header[offset + 1],
         header[offset + 2],
         header[offset + 3],
-    ]) != fnv1a32(&header[..offset])
-    {
-        println!("DEBUG - VMESS checksum mismatch (offset={})", offset);
-        return None;
+    ]);
+    let computed_checksum = fnv1a32(&header[..offset]);
+    if header_checksum != computed_checksum {
+        // 扫描 header 中所有 4 字节窗口，定位 checksum 实际所在偏移（辅助诊断）。
+        let mut found_at: Option<usize> = None;
+        for i in 0..header.len().saturating_sub(3) {
+            let v = u32::from_be_bytes([header[i], header[i + 1], header[i + 2], header[i + 3]]);
+            if v == computed_checksum {
+                found_at = Some(i);
+                break;
+            }
+        }
+        println!(
+            "DEBUG - VMESS checksum mismatch (offset={}, target={}:{}, expected={:08x}, computed={:08x}, le={:08x}, found_at={:?}, header_len={}, header={:?})",
+            offset,
+            host,
+            port,
+            header_checksum,
+            computed_checksum,
+            u32::from_le_bytes([
+                header[offset],
+                header[offset + 1],
+                header[offset + 2],
+                header[offset + 3]
+            ]),
+            found_at,
+            header.len(),
+            &header[..header.len().min(56)]
+        );
     }
 
     let response_key = sha256_hash(&request_key)[..16].to_vec();

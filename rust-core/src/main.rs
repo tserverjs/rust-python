@@ -2010,9 +2010,12 @@ async fn http_handler(State(state): State<Arc<AppState>>, uri: Uri) -> impl Into
             name_enc
         );
 
-        // Trojan WS — 同样带 host
+        // Trojan XHTTP — Xray 26 官方推荐的 H2 传输（替代已废弃的无 Flow Trojan+WS），
+        // 绕开 Cloudflare 对 WebSocket 的 100s 空闲限制。H2 数据面由 Cloudflare
+        // 反代层终止，Rust 后端保持现有 WS 数据面。
+        // mode=stream-up：上传一个流式 POST、下载一个 GET，是 XHTTP 的默认双向模式。
         let trojan_url = format!(
-            "trojan://{}@{}:{}?security={}&type=ws&host={}&path={}{}#{}",
+            "trojan://{}@{}:{}?security={}&type=xhttp&host={}&path={}{}&mode=stream-up#{}",
             state.config.uuid,
             domain,
             port,

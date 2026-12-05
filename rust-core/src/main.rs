@@ -686,7 +686,6 @@ const SS_AEAD_LEN_CHUNK: usize = 2 + SS_AEAD_TAG_LEN; // 加密长度字段 = 18
 #[derive(Clone)]
 struct SsAeadCipher {
     cipher: Aes128Gcm,
-    subkey: [u8; 16],
     nonce: [u8; 12],
     counter: u64,
 }
@@ -700,20 +699,9 @@ impl SsAeadCipher {
         let cipher = Aes128Gcm::new_from_slice(&subkey).ok()?;
         Some(Self {
             cipher,
-            subkey,
             nonce: [0u8; 12],
             counter: 0,
         })
-    }
-
-    /// Xray 的请求/响应方向使用相互独立的 nonce 计数器。
-    fn independent(&self) -> Self {
-        Self {
-            cipher: Aes128Gcm::new_from_slice(&self.subkey).unwrap(),
-            subkey: self.subkey,
-            nonce: [0u8; 12],
-            counter: 0,
-        }
     }
 
     fn advance_nonce(&mut self) {
@@ -1586,6 +1574,7 @@ async fn relay_ss_aead(
     initial_plain: &[u8],
     mut stream: WsByteStream,
     mut request_cipher: SsAeadCipher,
+    password: &str,
 ) {
     if is_blocked_domain(&host) {
         println!("DEBUG - Blocked domain: {}", host);
@@ -1614,6 +1603,28 @@ async fn relay_ss_aead(
     };
 
     let _ = tcp.set_nodelay(true);
+
+    // Xray SS AEAD 协议：服务端必须先用 16 字节随机 IV 做 HKDF-SHA1 派生
+    // 响应方向的 subkey，然后把 IV 发给客户端；之后所有响应分块用该 IV
+    // 的加密器包装。客户端（Xray）在读到第一字节时即等待这个 IV。
+    let mut resp_iv = [0u8; 16];
+    for i in 0..16 {
+        resp_iv[i] = rand::random();
+    }
+    let mut response_cipher = match SsAeadCipher::new(password, &resp_iv) {
+        Some(c) => c,
+        None => {
+            println!("DEBUG - SS AEAD response cipher init failed");
+            let _ = sender.close().await;
+            return;
+        }
+    };
+    // 发送 IV 给客户端（先于任何加密数据）
+    if sender.send(Message::Binary(resp_iv.to_vec())).await.is_err() {
+        let _ = sender.close().await;
+        return;
+    }
+
     if !initial_plain.is_empty() {
         if let Err(e) = tcp.write_all(initial_plain).await {
             println!("DEBUG - SS AEAD write initial failed: {}", e);
@@ -1622,7 +1633,6 @@ async fn relay_ss_aead(
         }
     }
 
-    let mut response_cipher = request_cipher.independent();
     let (mut tcp_read, mut tcp_write) = tcp.split();
 
     let ws_to_tcp = async move {
@@ -1853,10 +1863,10 @@ async fn handle_socket(socket: WebSocket, state: Arc<AppState>) {
                     Some(v) => v,
                     None => return,
                 };
-                if let Some((host, port, consumed)) = parse_socks5_request(&first) {
+                if let Some((host, port, consumed)) = parse_shadowsocks_request(&first) {
                     let rest = first[consumed..].to_vec();
                     println!("DEBUG - SS AEAD auth OK, target={}:{}", host, port);
-                    relay_ss_aead(sender, host, port, &rest, stream, request_cipher).await;
+                    relay_ss_aead(sender, host, port, &rest, stream, request_cipher, &state.config.uuid).await;
                     return;
                 }
                 println!("DEBUG - SS AEAD invalid socks5 request");
@@ -2187,24 +2197,30 @@ mod tests {
 
     #[tokio::test]
     async fn shadowsocks_aead_response_matches_xray() {
-        let iv = [0x11u8; 16];
-        let stream = build_ss_aead_stream(TEST_UUID, &iv, &[1, 8, 8, 8, 8, 0, 80]);
-        let cipher = ss_aead_probe(&stream, TEST_UUID).unwrap();
-        let mut response = cipher.independent();
-        let frame = response.wrap_chunk(b"hello").unwrap();
+        let req_iv = [0x11u8; 16];
+        let stream = build_ss_aead_stream(TEST_UUID, &req_iv, &[1, 8, 8, 8, 8, 0, 80]);
+        let _cipher = ss_aead_probe(&stream, TEST_UUID).unwrap();
 
-        // 用与 Xray 客户端完全一致的独立解密器验证
+        // 服务端：随机响应 IV（16 字节）发给客户端，然后加密第一个数据分块。
+        let resp_iv: [u8; 16] = [2; 16];
+        let mut resp_cipher = SsAeadCipher::new(TEST_UUID, &resp_iv).unwrap();
+        let data_frame = resp_cipher.wrap_chunk(b"hello").unwrap();
+
+        // Xray 客户端侧验证：
+        // 1. 先读 16 字节 IV
+        // 2. 用 IV 做 HKDF-SHA1 派生响应 subkey
+        // 3. 用该 subkey 解密数据分块
         let key = Md5::digest(TEST_UUID.as_bytes());
-        let hk = Hkdf::<Sha1>::new(Some(&iv), &key);
+        let hk = Hkdf::<Sha1>::new(Some(&resp_iv), &key);
         let mut subkey = [0u8; 16];
         hk.expand(b"ss-subkey", &mut subkey).unwrap();
         let dec = Aes128Gcm::new_from_slice(&subkey).unwrap();
         let mut nonce = [0u8; 12];
         nonce[..8].copy_from_slice(&0u64.to_le_bytes());
-        let len = dec.decrypt(Nonce::from_slice(&nonce), &frame[..18]).unwrap();
+        let len = dec.decrypt(Nonce::from_slice(&nonce), &data_frame[..18]).unwrap();
         assert_eq!(len, 5u16.to_be_bytes());
         nonce[..8].copy_from_slice(&1u64.to_le_bytes());
-        let plain = dec.decrypt(Nonce::from_slice(&nonce), &frame[18..]).unwrap();
+        let plain = dec.decrypt(Nonce::from_slice(&nonce), &data_frame[18..]).unwrap();
         assert_eq!(plain, b"hello");
     }
 

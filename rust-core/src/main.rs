@@ -1801,7 +1801,7 @@ async fn relay_vmess(mut sender: WsSender, mut stream: WsByteStream, conn: Vmess
 // ==================== WebSocket Handler ====================
 
 async fn handle_socket(socket: WebSocket, state: Arc<AppState>) {
-    let (sender, mut receiver) = socket.split();
+    let (mut sender, mut receiver) = socket.split();
 
     let mut buf: Vec<u8> = Vec::with_capacity(8192);
     let first_msg_timeout = Duration::from_secs(5);
@@ -1836,6 +1836,12 @@ async fn handle_socket(socket: WebSocket, state: Arc<AppState>) {
             if let Some((host, port, consumed)) = parse_vless_request(&buf, &state.config.uuid) {
                 let rest = buf[consumed..].to_vec();
                 println!("DEBUG - VLESS auth OK, target={}:{}", host, port);
+                // VLESS 协议：服务端必须先发 2 字节响应头 [0, 0]
+                // （version=0, cmd=0），客户端读完请求后才等这个确认。
+                // 漏掉此步 Xray 客户端会在读完请求后收到裸数据，解析失败断开。
+                if sender.send(Message::Binary(vec![0u8, 0u8])).await.is_err() {
+                    return;
+                }
                 let ws = sender.reunite(receiver).unwrap();
                 relay_tcp(ws, host, port, &rest, "VLESS").await;
                 return;
@@ -1983,24 +1989,38 @@ async fn http_handler(State(state): State<Arc<AppState>>, uri: Uri) -> impl Into
         let host_enc = percent_encode(domain.as_bytes());
         let path_enc = percent_encode(format!("/{}", state.config.ws_path).as_bytes());
 
-        // 无 TLS 时不要带 sni/fp：Xray/v2rayN 在 security=none 下会忽略它们，
-        // 但部分客户端会拿 sni（此处是纯 IP）去做额外校验。
+        // 无 TLS 时不输出 sni/fp：Xray 对无 TLS 连接忽略它们，
+        // 但部分客户端会拿 sni（此处是纯 IP）去做额外校验，引发 core 失败。
         let tls_query = if tls_param == "tls" {
             format!("&sni={}&fp=chrome", host_enc)
         } else {
             String::new()
         };
 
-        // VLESS WS
+        // VLESS WS — host 参数必须带，WS 升级的 Host 头匹配它
         let vless_url = format!(
-            "vless://{}@{}:{}?encryption=none&security={}&type=ws&path={}{}#{}",
-            state.config.uuid, domain, port, tls_param, path_enc, tls_query, name_enc
+            "vless://{}@{}:{}?encryption=none&security={}&type=ws&host={}&path={}{}#{}",
+            state.config.uuid,
+            domain,
+            port,
+            tls_param,
+            host_enc,
+            path_enc,
+            tls_query,
+            name_enc
         );
 
-        // Trojan WS
+        // Trojan WS — 同样带 host
         let trojan_url = format!(
-            "trojan://{}@{}:{}?security={}&type=ws&path={}{}#{}",
-            state.config.uuid, domain, port, tls_param, path_enc, tls_query, name_enc
+            "trojan://{}@{}:{}?security={}&type=ws&host={}&path={}{}#{}",
+            state.config.uuid,
+            domain,
+            port,
+            tls_param,
+            host_enc,
+            path_enc,
+            tls_query,
+            name_enc
         );
 
         // Shadowsocks (v2ray-plugin + websocket)

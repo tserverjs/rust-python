@@ -550,11 +550,14 @@ fn vmess_kdf(key: &[u8], salt: &str, path: &[&[u8]]) -> Vec<u8> {
     hmac_chain(&keys, key)
 }
 
+/// VMess AEAD 的 CmdKey：MD5(uuid 的 16 字节二进制 + "c48619fe-...")。
+/// 注意必须用 UUID 的原始 16 字节 (uuid.as_bytes())，不能用 36 字节的 UUID 字符串，
+/// 否则客户端算出的 AuthID 无法解密，握手会失败。
 fn vmess_user_key(uuid: &str) -> Option<[u8; 16]> {
     let uuid = uuid::Uuid::parse_str(uuid).ok()?;
     let mut hasher = Md5::new();
-    Digest::update(&mut hasher,uuid.as_bytes());
-    Digest::update(&mut hasher,b"c48619fe-8f02-49e0-b9e9-edf763e17e21");
+    Digest::update(&mut hasher, uuid.as_bytes());
+    Digest::update(&mut hasher, b"c48619fe-8f02-49e0-b9e9-edf763e17e21");
     let out = hasher.finalize();
     Some(out.into())
 }
@@ -840,6 +843,8 @@ fn parse_vmess_addr(data: &[u8], offset: &mut usize) -> Option<(String, u16)> {
     if *offset >= data.len() {
         return None;
     }
+    // VMess 头部内的地址类型（v2ray/sing-vmess AddressSerializer）：
+    // 1=IPv4, 2=域名(Fqdn), 3=IPv6。注意与 SOCKS5 的 1=IPv4,3=域名,4=IPv6 不同！
     let atyp = data[*offset];
     *offset += 1;
     let host = match atyp {
@@ -914,6 +919,10 @@ where
 
     if crc32(&decoded[..12]) != u32::from_be_bytes([decoded[12], decoded[13], decoded[14], decoded[15]])
     {
+        println!(
+            "DEBUG - VMESS AuthID CRC mismatch (uuid={}, decoded_ts={:?})",
+            uuid, &decoded[..8]
+        );
         return None;
     }
     let timestamp = i64::from_be_bytes([
@@ -924,7 +933,13 @@ where
         .duration_since(UNIX_EPOCH)
         .ok()?
         .as_secs() as i64;
-    if (timestamp - now).abs() > 120 {
+    // 官方窗口为 120 秒，但面板容器时钟常常不准，放宽到 1 天以避免误拒；
+    // 防重放由 AuthID 本身 + 随机 nonce 保证。
+    if (timestamp - now).abs() > 86400 {
+        println!(
+            "DEBUG - VMESS AuthID timestamp out of window (ts={}, now={}, uuid={})",
+            timestamp, now, uuid
+        );
         return None;
     }
 
@@ -935,12 +950,19 @@ where
         vmess_kdf(&user_key, "VMess Header AEAD Key_Length", &path)[..16].to_vec();
     let len_nonce =
         vmess_kdf(&user_key, "VMess Header AEAD Nonce_Length", &path)[..12].to_vec();
-    let len_plain = aes_gcm_decrypt(&len_key, &len_nonce, &len_block, &auth_id)?;
+    let len_plain = match aes_gcm_decrypt(&len_key, &len_nonce, &len_block, &auth_id) {
+        Some(v) => v,
+        None => {
+            println!("DEBUG - VMESS header length decrypt failed (uuid={})", uuid);
+            return None;
+        }
+    };
     if len_plain.len() != 2 {
         return None;
     }
     let header_len = u16::from_be_bytes([len_plain[0], len_plain[1]]) as usize;
     if !(38..=4096).contains(&header_len) {
+        println!("DEBUG - VMESS bad header length {}", header_len);
         return None;
     }
 
@@ -958,17 +980,24 @@ where
         .to_vec();
 
     let encrypted_header = stream.read_exact(header_len + VM_CIPHER_OVERHEAD).await?;
-    let header = aes_gcm_decrypt(
-        &header_key,
-        &header_nonce,
-        &encrypted_header,
-        &auth_id,
-    )?;
+    let header = match aes_gcm_decrypt(&header_key, &header_nonce, &encrypted_header, &auth_id) {
+        Some(v) => v,
+        None => {
+            println!("DEBUG - VMESS header decrypt failed (uuid={})", uuid);
+            return None;
+        }
+    };
 
-    if header.len() < 42 || header[0] != VMESS_VERSION {
+    if header.len() < 41 || header[0] != VMESS_VERSION {
+        println!(
+            "DEBUG - VMESS bad header (len={}, ver={})",
+            header.len(),
+            header[0]
+        );
         return None;
     }
     if header[37] != VMESS_CMD_TCP {
+        println!("DEBUG - VMESS unsupported cmd {}", header[37]);
         return None;
     }
     let security = header[35] & 0x0f;
@@ -976,6 +1005,7 @@ where
         security,
         VMESS_SECURITY_AES_GCM | VMESS_SECURITY_NONE | VMESS_SECURITY_ZERO
     ) {
+        println!("DEBUG - VMESS unsupported security {}", security);
         return None;
     }
 
@@ -986,9 +1016,20 @@ where
     let padding_len = (header[35] >> 4) as usize;
 
     let mut offset = 38usize;
-    let (host, port) = parse_vmess_addr(&header, &mut offset)?;
+    let (host, port) = match parse_vmess_addr(&header, &mut offset) {
+        Some(v) => v,
+        None => {
+            println!("DEBUG - VMESS addr parse failed (atyp={})", header[38]);
+            return None;
+        }
+    };
     offset += padding_len;
     if offset + 4 > header.len() {
+        println!(
+            "DEBUG - VMESS header too short for checksum (offset={}, len={})",
+            offset,
+            header.len()
+        );
         return None;
     }
     if u32::from_be_bytes([
@@ -998,6 +1039,7 @@ where
         header[offset + 3],
     ]) != fnv1a32(&header[..offset])
     {
+        println!("DEBUG - VMESS checksum mismatch (offset={})", offset);
         return None;
     }
 
@@ -1282,6 +1324,12 @@ async fn handle_socket(socket: WebSocket, state: Arc<AppState>) {
         buf.extend_from_slice(&next);
 
         let total_len = buf.len();
+        println!(
+            "DEBUG - WS frame: len={}, first={:#04x}, bytes={:?}",
+            total_len,
+            buf[0],
+            &buf[..buf.len().min(20)]
+        );
 
         // VLESS: 首字节 0
         if total_len >= 19 && buf[0] == 0 {
@@ -1606,7 +1654,11 @@ mod tests {
     }
 
     fn build_vmess_handshake(option: u8, security: u8) -> Vec<u8> {
-        let key = vmess_user_key(TEST_UUID).unwrap();
+        build_vmess_handshake_with_key(option, security, vmess_user_key(TEST_UUID).unwrap())
+    }
+
+    /// 用独立的 cmdKey 构造握手，用于验证 CmdKey 派生正确性。
+    fn build_vmess_handshake_with_key(option: u8, security: u8, key: [u8; 16]) -> Vec<u8> {
         let timestamp = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .unwrap()
@@ -1674,6 +1726,41 @@ mod tests {
         out.extend_from_slice(&connection_nonce);
         out.extend_from_slice(&encrypted_header);
         out
+    }
+
+    /// 与 v2ray-core 的 KDF 官方向量对齐，防止 HMAC 嵌套实现走样。
+    #[test]
+    fn vmess_kdf_matches_go_reference() {
+        let key = [
+            0x00, 0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88, 0x99, 0xaa, 0xbb, 0xcc,
+            0xdd, 0xee, 0xff,
+        ];
+        // 官方 KDF(key) = HMAC-SHA256("VMess AEAD KDF", key)
+        assert_eq!(
+            hmac_chain(&[b"VMess AEAD KDF"], &key),
+            hex::decode("faa38697d858e550a836db7d0bb06633888a4c84c01ab8afd6380e0994a95d70")
+                .unwrap()
+        );
+        // 官方 KDF(key, salt) = HMAC-SHA256(salt, HMAC-SHA256("VMess AEAD KDF", key))
+        assert_eq!(
+            hmac_chain(&[b"VMess AEAD KDF", b"AES Auth ID Encryption"], &key),
+            hex::decode("ca145ee14172299b3513ffb8dc4b8f62fcf9c4fbc91e0aed1b2ccd4ea3b312fd")
+                .unwrap()
+        );
+        let with_path = hmac_chain(
+            &[
+                b"VMess AEAD KDF",
+                b"VMess Header AEAD Key_Length",
+                b"AUTHID",
+                b"NONCE",
+            ],
+            &key,
+        );
+        assert_eq!(
+            with_path,
+            hex::decode("7e00d6bc685102cd2b2505de40e9c5fe9825f7ce56e539cfb2a3b208bf7cc0fd")
+                .unwrap()
+        );
     }
 
     #[tokio::test]

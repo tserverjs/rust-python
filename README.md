@@ -135,26 +135,32 @@ cargo build --release
 # 产物在 rust-core/target/release/web
 ```
 
-**编译静态 musl 版**（推荐，产物可在任意 Linux 容器运行）：
+**编译静态 musl 版**（推荐，产物可在任意 Linux 容器运行）。
+
+Linux 主机（与 CI 一致，最省事）：
 
 ```bash
 cd rust-core
 rustup target add x86_64-unknown-linux-musl
+sudo apt-get install -y musl-tools
 cargo build --release --target x86_64-unknown-linux-musl
 # 产物在 rust-core/target/x86_64-unknown-linux-musl/release/web
-# 用 file 检查，应显示 "statically linked"
+file rust-core/target/x86_64-unknown-linux-musl/release/web  # 应为 statically linked / static-pie linked
 ```
 
-本机没有 musl 工具链时，用官方 Docker 镜像编译即可（无需安装任何交叉编译器）：
+macOS 或没有 musl 工具链的机器，直接用官方 Docker 镜像编译（不需要装任何交叉编译器）：
 
 ```bash
 cd rust-core
 docker run --rm -v "$PWD":/src -w /src \
-  -v "$HOME/.cargo/registry":/usr/local/cargo/registry \
   rust:alpine \
   sh -c 'apk add --no-cache musl-dev && cargo build --release'
 # 产物在 rust-core/target/release/web（Linux musl 静态链接）
 ```
+
+> macOS 上直接 `cargo build --target x86_64-unknown-linux-musl` 通常会失败：
+> `ring` 等依赖要编译 C 代码，需要 `x86_64-linux-musl-gcc` 这一套交叉编译器。
+> 走 Docker 或直接用 GitHub Actions 编译最稳。
 
 > 注意：`rust:alpine` 的产物落在容器内的 `target/release`，与宿主 `target/release` 目录同名，
 > 在 macOS 上编译本机版本后混用容易拿错文件，用 `file` 确认一下即可。

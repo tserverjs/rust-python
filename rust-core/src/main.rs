@@ -25,9 +25,11 @@ use base64::{
 };
 use crc32fast::hash as crc32;
 use futures::{sink::SinkExt, stream::StreamExt};
+use hkdf::Hkdf;
 use md5::Md5;
 use rand::random;
 use serde_json::Value;
+use sha1::Sha1;
 use sha2::{
     digest::{ExtendableOutput, Update},
     Digest, Sha224, Sha256,
@@ -483,9 +485,112 @@ fn trojan_hash_matches(received_hash: &str, uuid: &str) -> bool {
     false
 }
 
-// Shadowsocks: 直接 socks5_addr
+// Shadowsocks: 明文模式的 socks5_addr（兼容旧客户端）
 fn parse_shadowsocks_request(data: &[u8]) -> Option<(String, u16, usize)> {
     parse_socks5_request(data)
+}
+
+// ==================== Shadowsocks AEAD（Xray 兼容）====================
+
+const SS_AEAD_TAG_LEN: usize = 16;
+const SS_AEAD_LEN_CHUNK: usize = 2 + SS_AEAD_TAG_LEN; // 加密长度字段 = 18 字节
+
+/// 与 Xray-core 兼容的 Shadowsocks AEAD 流。
+/// key = MD5(password)[:16]，subkey = HKDF-SHA1(key, salt=IV, info="ss-subkey")，
+/// nonce 为 12 字节小端计数器（从 0 开始），长度字段与载荷分别用连续 nonce 加密。
+#[derive(Clone)]
+struct SsAeadCipher {
+    cipher: Aes128Gcm,
+    subkey: [u8; 16],
+    nonce: [u8; 12],
+    counter: u64,
+}
+
+impl SsAeadCipher {
+    fn new(password: &str, iv: &[u8]) -> Option<Self> {
+        let key = Md5::digest(password.as_bytes());
+        let hk = Hkdf::<Sha1>::new(Some(iv), &key);
+        let mut subkey = [0u8; 16];
+        hk.expand(b"ss-subkey", &mut subkey).ok()?;
+        let cipher = Aes128Gcm::new_from_slice(&subkey).ok()?;
+        Some(Self {
+            cipher,
+            subkey,
+            nonce: [0u8; 12],
+            counter: 0,
+        })
+    }
+
+    /// Xray 的请求/响应方向使用相互独立的 nonce 计数器。
+    fn independent(&self) -> Self {
+        Self {
+            cipher: Aes128Gcm::new_from_slice(&self.subkey).unwrap(),
+            subkey: self.subkey,
+            nonce: [0u8; 12],
+            counter: 0,
+        }
+    }
+
+    fn advance_nonce(&mut self) {
+        self.nonce[..8].copy_from_slice(&self.counter.to_le_bytes());
+        self.counter = self.counter.wrapping_add(1);
+    }
+
+    fn open(&mut self, ciphertext: &[u8]) -> Option<Vec<u8>> {
+        self.advance_nonce();
+        self.cipher
+            .decrypt(Nonce::from_slice(&self.nonce), ciphertext)
+            .ok()
+    }
+
+    fn seal(&mut self, plaintext: &[u8]) -> Option<Vec<u8>> {
+        self.advance_nonce();
+        self.cipher
+            .encrypt(Nonce::from_slice(&self.nonce), plaintext)
+            .ok()
+    }
+
+    /// 读取一个 SS AEAD 分块；None 表示 EOF 或认证失败。
+    async fn read_chunk<R: AsyncByteReader>(&mut self, reader: &mut R) -> Option<Vec<u8>> {
+        let enc_len = reader.read_exact(SS_AEAD_LEN_CHUNK).await?;
+        let plain_len = self.open(&enc_len)?;
+        if plain_len.len() != 2 {
+            return None;
+        }
+        let len = u16::from_be_bytes([plain_len[0], plain_len[1]]) as usize;
+        if len == 0 || len > 65535 - SS_AEAD_TAG_LEN {
+            return None;
+        }
+        let enc_payload = reader.read_exact(len + SS_AEAD_TAG_LEN).await?;
+        self.open(&enc_payload)
+    }
+
+    /// 封装一个明文分块；空分块即 Xray 的 EOF 标记。
+    fn wrap_chunk(&mut self, plaintext: &[u8]) -> Option<Vec<u8>> {
+        let len_bytes = (plaintext.len() as u16).to_be_bytes();
+        let mut out = self.seal(&len_bytes)?;
+        out.extend_from_slice(&self.seal(plaintext)?);
+        Some(out)
+    }
+}
+
+/// 试探 buf 是否为 SS AEAD 流：16 字节 IV + 18 字节加密长度字段。
+/// GCM 认证通过才认领，避免与 VMess AEAD 混淆；返回的对象计数器仍是 0。
+fn ss_aead_probe(buf: &[u8], password: &str) -> Option<SsAeadCipher> {
+    if buf.len() < 16 + SS_AEAD_LEN_CHUNK + SS_AEAD_TAG_LEN {
+        return None;
+    }
+    let fresh = SsAeadCipher::new(password, &buf[..16])?;
+    let mut probe = fresh.clone();
+    let plain_len = probe.open(&buf[16..16 + SS_AEAD_LEN_CHUNK])?;
+    if plain_len.len() != 2 {
+        return None;
+    }
+    let len = u16::from_be_bytes([plain_len[0], plain_len[1]]) as usize;
+    if len == 0 || len > 65535 - SS_AEAD_TAG_LEN {
+        return None;
+    }
+    Some(fresh)
 }
 
 // ==================== VMESS AEAD ====================
@@ -1287,6 +1392,95 @@ async fn relay_tcp(ws: WebSocket, host: String, port: u16, rest_data: &[u8]) {
     // 连接结束（reply 持有 sender，此时已 drop）
 }
 
+/// Shadowsocks AEAD 转发：WebSocket 里的分块先解密再写目标 TCP，
+/// 目标 TCP 的回包按 Xray 格式重新加密后发回 WebSocket。
+async fn relay_ss_aead(
+    mut sender: WsSender,
+    host: String,
+    port: u16,
+    initial_plain: &[u8],
+    mut stream: WsByteStream,
+    mut request_cipher: SsAeadCipher,
+) {
+    if is_blocked_domain(&host) {
+        println!("DEBUG - Blocked domain: {}", host);
+        let _ = sender.close().await;
+        return;
+    }
+
+    let resolved = resolve_host(&host).await;
+    let mut tcp = match timeout(
+        Duration::from_secs(5),
+        TcpStream::connect((resolved.as_str(), port)),
+    )
+    .await
+    {
+        Ok(Ok(s)) => s,
+        Ok(Err(e)) => {
+            println!("DEBUG - SS AEAD TCP connect failed: {}:{} err={}", host, port, e);
+            let _ = sender.close().await;
+            return;
+        }
+        Err(_) => {
+            println!("DEBUG - SS AEAD TCP connect timeout: {}:{}", host, port);
+            let _ = sender.close().await;
+            return;
+        }
+    };
+
+    let _ = tcp.set_nodelay(true);
+    if !initial_plain.is_empty() {
+        if let Err(e) = tcp.write_all(initial_plain).await {
+            println!("DEBUG - SS AEAD write initial failed: {}", e);
+            let _ = sender.close().await;
+            return;
+        }
+    }
+
+    let mut response_cipher = request_cipher.independent();
+    let (mut tcp_read, mut tcp_write) = tcp.split();
+
+    let ws_to_tcp = async move {
+        while let Some(chunk) = request_cipher.read_chunk(&mut stream).await {
+            if chunk.is_empty() {
+                break;
+            }
+            if tcp_write.write_all(&chunk).await.is_err() {
+                break;
+            }
+        }
+        let _ = tcp_write.shutdown().await;
+    };
+
+    let tcp_to_ws = async move {
+        let mut buf = vec![0u8; 65536];
+        loop {
+            match tcp_read.read(&mut buf).await {
+                Ok(0) => break,
+                Ok(n) => {
+                    let frame = match response_cipher.wrap_chunk(&buf[..n]) {
+                        Some(f) => f,
+                        None => break,
+                    };
+                    if sender.send(Message::Binary(frame)).await.is_err() {
+                        break;
+                    }
+                }
+                Err(e) => {
+                    println!("DEBUG - SS AEAD TCP read error: {}", e);
+                    break;
+                }
+            }
+        }
+        if let Some(frame) = response_cipher.wrap_chunk(&[]) {
+            let _ = sender.send(Message::Binary(frame)).await;
+        }
+        let _ = sender.close().await;
+    };
+
+    let _ = tokio::join!(ws_to_tcp, tcp_to_ws);
+}
+
 async fn relay_vmess(mut sender: WsSender, mut stream: WsByteStream, conn: VmessConnection) {
     let response = match build_vmess_response(&conn) {
         Some(bytes) => bytes,
@@ -1451,13 +1645,36 @@ async fn handle_socket(socket: WebSocket, state: Arc<AppState>) {
             }
         }
 
-        // Shadowsocks: 仅 7 字节 IPv4（避免与 58+ 字节的 Trojan hash 冲突）
+        // Shadowsocks: 明文兼容模式，仅 7 字节 IPv4（避免与 58+ 字节的 Trojan hash 冲突）
         if total_len == 7 && [1u8, 3, 4].contains(&buf[0]) {
             if let Some((host, port, consumed)) = parse_shadowsocks_request(&buf) {
                 let rest = buf[consumed..].to_vec();
                 println!("DEBUG - SS target={}:{}", host, port);
                 let ws = sender.reunite(receiver).unwrap();
                 relay_tcp(ws, host, port, &rest).await;
+                return;
+            }
+        }
+
+        // Shadowsocks AEAD（Xray/v2rayN 使用 aes-128-gcm）
+        if total_len >= 16 + SS_AEAD_LEN_CHUNK + SS_AEAD_TAG_LEN {
+            if let Some(cipher) = ss_aead_probe(&buf, &state.config.uuid) {
+                let mut stream = WsByteStream::new(receiver, buf);
+                if stream.read_exact(16).await.is_none() {
+                    return;
+                }
+                let mut request_cipher = cipher;
+                let first = match request_cipher.read_chunk(&mut stream).await {
+                    Some(v) => v,
+                    None => return,
+                };
+                if let Some((host, port, consumed)) = parse_socks5_request(&first) {
+                    let rest = first[consumed..].to_vec();
+                    println!("DEBUG - SS AEAD auth OK, target={}:{}", host, port);
+                    relay_ss_aead(sender, host, port, &rest, stream, request_cipher).await;
+                    return;
+                }
+                println!("DEBUG - SS AEAD invalid socks5 request");
                 return;
             }
         }
@@ -1556,28 +1773,24 @@ async fn http_handler(State(state): State<Arc<AppState>>, uri: Uri) -> impl Into
         let host_enc = percent_encode(domain.as_bytes());
         let path_enc = percent_encode(format!("/{}", state.config.ws_path).as_bytes());
 
+        // 无 TLS 时不要带 sni/fp：Xray/v2rayN 在 security=none 下会忽略它们，
+        // 但部分客户端会拿 sni（此处是纯 IP）去做额外校验。
+        let tls_query = if tls_param == "tls" {
+            format!("&sni={}&fp=chrome", host_enc)
+        } else {
+            String::new()
+        };
+
         // VLESS WS
         let vless_url = format!(
-            "vless://{}@{}:{}?encryption=none&security={}&sni={}&fp=chrome&type=ws&path={}#{}",
-            state.config.uuid,
-            domain,
-            port,
-            tls_param,
-            host_enc,
-            path_enc,
-            name_enc
+            "vless://{}@{}:{}?encryption=none&security={}&type=ws&path={}{}#{}",
+            state.config.uuid, domain, port, tls_param, path_enc, tls_query, name_enc
         );
 
         // Trojan WS
         let trojan_url = format!(
-            "trojan://{}@{}:{}?security={}&sni={}&fp=chrome&type=ws&path={}#{}",
-            state.config.uuid,
-            domain,
-            port,
-            tls_param,
-            host_enc,
-            path_enc,
-            name_enc
+            "trojan://{}@{}:{}?security={}&type=ws&path={}{}#{}",
+            state.config.uuid, domain, port, tls_param, path_enc, tls_query, name_enc
         );
 
         // Shadowsocks (v2ray-plugin + websocket)
@@ -1590,7 +1803,11 @@ async fn http_handler(State(state): State<Arc<AppState>>, uri: Uri) -> impl Into
             plugin.push_str(&format!("tls;sni={};", domain));
         }
         plugin.push_str("skip-cert-verify=true;mux=0");
-        let ss_method_password = URL_SAFE_NO_PAD.encode(format!("none:{}", state.config.uuid));
+        // Xray-core 的 Shadowsocks 只支持 AEAD cipher（aes-128-gcm /
+        // aes-256-gcm / chacha20-poly1305 / xchacha20-poly1305）。
+        // 用 none 会导致 v2rayN 生成非法配置，启动时报“运行 Core 失败”。
+        let ss_method_password =
+            URL_SAFE_NO_PAD.encode(format!("aes-128-gcm:{}", state.config.uuid));
         let ss_url = format!(
             "ss://{}@{}:{}?plugin={}#{}",
             ss_method_password,
@@ -1747,6 +1964,63 @@ mod tests {
             self.pos += len;
             Some(out)
         }
+    }
+
+    /// 按 Xray-core 的算法构造 SS AEAD 请求流：IV + 加密长度字段 + 加密载荷。
+    fn build_ss_aead_stream(password: &str, iv: &[u8; 16], payload: &[u8]) -> Vec<u8> {
+        let key = Md5::digest(password.as_bytes());
+        let hk = Hkdf::<Sha1>::new(Some(iv), &key);
+        let mut subkey = [0u8; 16];
+        hk.expand(b"ss-subkey", &mut subkey).unwrap();
+        let cipher = Aes128Gcm::new_from_slice(&subkey).unwrap();
+
+        let mut out = iv.to_vec();
+        let mut nonce = [0u8; 12];
+        nonce[..8].copy_from_slice(&0u64.to_le_bytes());
+        out.extend_from_slice(
+            &cipher
+                .encrypt(Nonce::from_slice(&nonce), &(payload.len() as u16).to_be_bytes()[..])
+                .unwrap(),
+        );
+        nonce[..8].copy_from_slice(&1u64.to_le_bytes());
+        out.extend_from_slice(&cipher.encrypt(Nonce::from_slice(&nonce), payload).unwrap());
+        out
+    }
+
+    #[tokio::test]
+    async fn shadowsocks_aead_probe_and_decrypt() {
+        let iv = [0x42u8; 16];
+        let payload = vec![1u8, 8, 8, 8, 8, 0, 80, 0xde, 0xad];
+        let stream = build_ss_aead_stream(TEST_UUID, &iv, &payload);
+        let mut cipher = ss_aead_probe(&stream, TEST_UUID).expect("SS AEAD probe failed");
+
+        let mut reader = VecReader::new(stream);
+        assert_eq!(reader.read_exact(16).await.unwrap(), iv.to_vec());
+        let got = cipher.read_chunk(&mut reader).await.expect("read chunk");
+        assert_eq!(got, payload);
+    }
+
+    #[tokio::test]
+    async fn shadowsocks_aead_response_matches_xray() {
+        let iv = [0x11u8; 16];
+        let stream = build_ss_aead_stream(TEST_UUID, &iv, &[1, 8, 8, 8, 8, 0, 80]);
+        let cipher = ss_aead_probe(&stream, TEST_UUID).unwrap();
+        let mut response = cipher.independent();
+        let frame = response.wrap_chunk(b"hello").unwrap();
+
+        // 用与 Xray 客户端完全一致的独立解密器验证
+        let key = Md5::digest(TEST_UUID.as_bytes());
+        let hk = Hkdf::<Sha1>::new(Some(&iv), &key);
+        let mut subkey = [0u8; 16];
+        hk.expand(b"ss-subkey", &mut subkey).unwrap();
+        let dec = Aes128Gcm::new_from_slice(&subkey).unwrap();
+        let mut nonce = [0u8; 12];
+        nonce[..8].copy_from_slice(&0u64.to_le_bytes());
+        let len = dec.decrypt(Nonce::from_slice(&nonce), &frame[..18]).unwrap();
+        assert_eq!(len, 5u16.to_be_bytes());
+        nonce[..8].copy_from_slice(&1u64.to_le_bytes());
+        let plain = dec.decrypt(Nonce::from_slice(&nonce), &frame[18..]).unwrap();
+        assert_eq!(plain, b"hello");
     }
 
     fn build_vmess_handshake(option: u8, security: u8) -> Vec<u8> {

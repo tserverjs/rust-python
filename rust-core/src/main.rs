@@ -533,41 +533,51 @@ fn parse_vless_request(data: &[u8], uuid: &str) -> Option<(String, u16, usize)> 
     None
 }
 
-// Trojan: 56 字节 hex hash（CRLF 分隔，SOCKS5 地址，无 cmd 字节）
+// Trojan 请求头，与 trojan-gfw / Xray 的 protocol.go 完全一致：
+//
+//   hex(sha224(password))     56 字节 ASCII
+//   "\r\n"                    2 字节
+//   CMD                       1 字节（1 = TCP，3 = UDP）
+//   ATYP + ADDR + PORT        1 + n + 2 字节（1=IPv4，3=域名，4=IPv6）
+//   "\r\n"                    2 字节
+//
+// 关键：CMD 字节必须跳过。少跳这 1 字节会把 CMD(0x01) 当成 ATYP=IPv4，
+// 于是整个地址和端口错位 1 字节，解析出 3.14.119.119:30510 这类垃圾目标，
+// 表现为 "Trojan auth OK" 之后 TCP connect 失败/超时。
 fn parse_trojan_request(data: &[u8], uuid: &str) -> Option<(String, u16, usize)> {
-    if data.len() < 58 {
+    const HASH_LEN: usize = 56;
+    // hash(56) + CRLF(2) + CMD(1) + ATYP(1) + 最小地址(1) + PORT(2) = 63
+    const MIN_LEN: usize = HASH_LEN + 2 + 1 + 1 + 1 + 2;
+    if data.len() < MIN_LEN {
         return None;
     }
-    let received_hash = std::str::from_utf8(&data[..56]).ok()?;
+    let received_hash = std::str::from_utf8(&data[..HASH_LEN]).ok()?;
     if !trojan_hash_matches(received_hash, uuid) {
         println!("DEBUG - Trojan hash mismatch, received={}", received_hash);
         return None;
     }
-    let mut offset = 56usize;
+    let mut offset = HASH_LEN;
+    if &data[offset..offset + 2] != b"\r\n" {
+        println!("DEBUG - Trojan missing CRLF after hash");
+        return None;
+    }
+    offset += 2;
+
+    let cmd = data[offset];
+    offset += 1;
+    if cmd != 1 {
+        // 3 = UDP，本服务端未实现；其余值说明不是标准 CMD 布局。
+        println!("DEBUG - Trojan unsupported cmd={}", cmd);
+        return None;
+    }
+
+    let (host, port, consumed) = parse_socks5_request(&data[offset..])?;
+    offset += consumed;
+    // 标准要求地址后还有 CRLF；个别客户端省略，缺失时不当作致命错误。
     if data.len() >= offset + 2 && &data[offset..offset + 2] == b"\r\n" {
         offset += 2;
     }
-    if offset >= data.len() {
-        return None;
-    }
-    // 主流 Xray / v2rayN：hash + CRLF + SOCKS5 地址（无 cmd 字节）。
-    // 直接解析 SOCKS5，成功则返回。
-    if let Some(parsed) = parse_socks5_request(&data[offset..]) {
-        let (host, port, consumed) = parsed;
-        return Some((host, port, offset + consumed));
-    }
-    // 部分实现（v2ray 旧版 WS 传输）：hash + CRLF + cmd(1) + SOCKS5 地址。
-    // 若 SOCKS5 首字节是合法的 TCP cmd(1)，则再往后跳 1 字节重试。
-    if data[offset] == 1 {
-        let off = offset + 1;
-        if off < data.len() {
-            if let Some(parsed) = parse_socks5_request(&data[off..]) {
-                let (host, port, consumed) = parsed;
-                return Some((host, port, off + consumed));
-            }
-        }
-    }
-    None
+    Some((host, port, offset))
 }
 
 // Trojan 密码校验：支持标准 UUID（带短横线）和无短横线 UUID 两种形式
@@ -1856,8 +1866,9 @@ async fn handle_socket(socket: WebSocket, state: Arc<AppState>) {
             }
         }
 
-        // Trojan: 56 字节 hex hash
-        if total_len >= 58 {
+        // Trojan: 56 字节 hex hash；完整头至少 63 字节
+        // （hash + CRLF + CMD + ATYP + 最小地址 + PORT），不足小窗等更多字节。
+        if total_len >= 63 {
             if let Some((host, port, consumed)) =
                 parse_trojan_request(&buf, &state.config.uuid)
             {
@@ -2545,6 +2556,94 @@ mod tests {
         assert_eq!(host, "www.google.com");
         assert_eq!(port, 443);
         assert_eq!(consumed, data.len());
+    }
+
+    /// 按 trojan-gfw / Xray protocol.go 的真实线上格式构造 Trojan 请求头：
+    /// hash + CRLF + CMD + ATYP/addr/port + CRLF [+ payload]
+    fn build_trojan_request(domain: &str, port: u16, cmd: u8, trailing_crlf: bool) -> Vec<u8> {
+        let mut out = Vec::new();
+        out.extend_from_slice(trojan_hash(TEST_UUID).as_bytes());
+        out.extend_from_slice(b"\r\n");
+        out.push(cmd);
+        out.push(3); // ATYP = 域名
+        out.push(domain.len() as u8);
+        out.extend_from_slice(domain.as_bytes());
+        out.extend_from_slice(&port.to_be_bytes());
+        if trailing_crlf {
+            out.extend_from_slice(b"\r\n");
+        }
+        out
+    }
+
+    fn trojan_hash(uuid: &str) -> String {
+        let mut hasher = Sha224::new();
+        Digest::update(&mut hasher, uuid.replace('-', "").as_bytes());
+        hex::encode(hasher.finalize())
+    }
+
+    /// 回归测试：CMD 字节必须被跳过。
+    /// 旧实现漏跳 CMD，导致 CMD(0x01) 被当成 ATYP=IPv4，
+    /// 解析出 3.14.119.119:30510 这类垃圾目标（真实线上故障）。
+    #[test]
+    fn trojan_header_skips_cmd_byte() {
+        let data = build_trojan_request("www.google.com", 443, 1, true);
+        let (host, port, consumed) = parse_trojan_request(&data, TEST_UUID).unwrap();
+        assert_eq!(host, "www.google.com");
+        assert_eq!(port, 443);
+        assert_eq!(consumed, data.len());
+    }
+
+    /// payload 必须原样保留在 consumed 之后的 rest 里。
+    #[test]
+    fn trojan_header_keeps_payload() {
+        let mut data = build_trojan_request("example.org", 8443, 1, true);
+        let payload = b"\x16\x03\x01\x00\x05hello";
+        data.extend_from_slice(payload);
+        let (host, port, consumed) = parse_trojan_request(&data, TEST_UUID).unwrap();
+        assert_eq!(host, "example.org");
+        assert_eq!(port, 8443);
+        assert_eq!(&data[consumed..], payload);
+    }
+
+    /// 缺省尾部 CRLF 的客户端也应兼容（不当作致命错误）。
+    #[test]
+    fn trojan_header_without_trailing_crlf() {
+        let data = build_trojan_request("www.google.com", 443, 1, false);
+        let (host, port, _) = parse_trojan_request(&data, TEST_UUID).unwrap();
+        assert_eq!(host, "www.google.com");
+        assert_eq!(port, 443);
+    }
+
+    /// IPv4 字面量目标（ATYP=1）。
+    #[test]
+    fn trojan_header_ipv4_target() {
+        let mut data = Vec::new();
+        data.extend_from_slice(trojan_hash(TEST_UUID).as_bytes());
+        data.extend_from_slice(b"\r\n");
+        data.push(1); // CMD TCP
+        data.push(1); // ATYP IPv4
+        data.extend_from_slice(&[93, 184, 216, 34]);
+        data.extend_from_slice(&443u16.to_be_bytes());
+        data.extend_from_slice(b"\r\n");
+        let (host, port, consumed) = parse_trojan_request(&data, TEST_UUID).unwrap();
+        assert_eq!(host, "93.184.216.34");
+        assert_eq!(port, 443);
+        assert_eq!(consumed, data.len());
+    }
+
+    /// UDP（CMD=3）未实现，必须明确拒绝而不是错位解析。
+    #[test]
+    fn trojan_udp_cmd_rejected() {
+        let data = build_trojan_request("www.google.com", 443, 3, true);
+        assert!(parse_trojan_request(&data, TEST_UUID).is_none());
+    }
+
+    /// 错误密码必须拒绝。
+    #[test]
+    fn trojan_bad_hash_rejected() {
+        let mut data = build_trojan_request("www.google.com", 443, 1, true);
+        data[..56].copy_from_slice(&[b'0'; 56]);
+        assert!(parse_trojan_request(&data, TEST_UUID).is_none());
     }
 
     #[test]

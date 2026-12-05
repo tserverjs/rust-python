@@ -582,9 +582,97 @@ fn trojan_hash_matches(received_hash: &str, uuid: &str) -> bool {
     false
 }
 
-// Shadowsocks: 明文模式的 socks5_addr（兼容旧客户端）
-fn parse_shadowsocks_request(data: &[u8]) -> Option<(String, u16, usize)> {
+// Xray/sing-shadowsocks 使用 PortThenAddress，且地址类型为 1=IPv4, 2=域名, 3=IPv6。
+fn parse_ss_host(data: &[u8], offset: &mut usize) -> Option<String> {
+    if *offset >= data.len() {
+        return None;
+    }
+    let atyp = data[*offset];
+    *offset += 1;
+    match atyp {
+        1 => {
+            if *offset + 4 > data.len() {
+                return None;
+            }
+            let ip = format!(
+                "{}.{}.{}.{}",
+                data[*offset],
+                data[*offset + 1],
+                data[*offset + 2],
+                data[*offset + 3]
+            );
+            *offset += 4;
+            Some(ip)
+        }
+        2 => {
+            if *offset >= data.len() {
+                return None;
+            }
+            let len = data[*offset] as usize;
+            *offset += 1;
+            if *offset + len > data.len() {
+                return None;
+            }
+            let domain = String::from_utf8_lossy(&data[*offset..*offset + len]).to_string();
+            *offset += len;
+            Some(domain)
+        }
+        3 => {
+            if *offset + 16 > data.len() {
+                return None;
+            }
+            let mut ip = String::new();
+            for i in 0..8 {
+                if i > 0 {
+                    ip.push(':');
+                }
+                ip.push_str(&format!(
+                    "{:02x}{:02x}",
+                    data[*offset + i * 2],
+                    data[*offset + i * 2 + 1]
+                ));
+            }
+            *offset += 16;
+            Some(ip)
+        }
+        _ => None,
+    }
+}
+
+fn parse_ss_port_then_addr(data: &[u8]) -> Option<(String, u16, usize)> {
+    if data.len() < 3 {
+        return None;
+    }
+    let port = u16::from_be_bytes([data[0], data[1]]);
+    let mut offset = 2usize;
+    let host = parse_ss_host(data, &mut offset)?;
+    Some((host, port, offset))
+}
+
+fn parse_ss_addr_then_port(data: &[u8]) -> Option<(String, u16, usize)> {
     parse_socks5_request(data)
+}
+
+// Shadowsocks: Xray 用 port-first + 1/2/3；旧 sing-box 等客户端可能是 addr-first + SOCKS5。
+// 优先 Xray 布局，并校验端口合法性；保留兼容路径。
+fn parse_shadowsocks_request(data: &[u8]) -> Option<(String, u16, usize)> {
+    if let Some((host, port, consumed)) = parse_ss_port_then_addr(data) {
+        if port != 0 {
+            println!(
+                "DEBUG - SS target layout=port-first, {}:{}",
+                host, port
+            );
+            return Some((host, port, consumed));
+        }
+    }
+    if let Some((host, port, consumed)) = parse_ss_addr_then_port(data) {
+        println!(
+            "DEBUG - SS target layout=addr-first, {}:{}",
+            host, port
+        );
+        return Some((host, port, consumed));
+    }
+    None
 }
 
 // ==================== Shadowsocks AEAD（Xray 兼容）====================
@@ -2393,6 +2481,36 @@ mod tests {
     fn vless_target_addr_first_compatible() {
         let data = build_vless_request(false);
         let (host, port, consumed) = parse_vless_request(&data, TEST_UUID).unwrap();
+        assert_eq!(host, "www.google.com");
+        assert_eq!(port, 443);
+        assert_eq!(consumed, data.len());
+    }
+
+    #[test]
+    fn ss_target_port_first_xray() {
+        // Xray Shadowsocks 目标：port(2 BE) + atyp(2=域名) + len + 域名
+        let domain = b"www.google.com";
+        let mut data = Vec::new();
+        data.extend_from_slice(&443u16.to_be_bytes());
+        data.push(2);
+        data.push(domain.len() as u8);
+        data.extend_from_slice(domain);
+        let (host, port, consumed) = parse_shadowsocks_request(&data).unwrap();
+        assert_eq!(host, "www.google.com");
+        assert_eq!(port, 443);
+        assert_eq!(consumed, data.len());
+    }
+
+    #[test]
+    fn ss_target_addr_first_legacy_socks5() {
+        // 旧 sing-box 风格：SOCKS5 addr-first（atyp 3）
+        let domain = b"www.google.com";
+        let mut data = Vec::new();
+        data.push(3);
+        data.push(domain.len() as u8);
+        data.extend_from_slice(domain);
+        data.extend_from_slice(&443u16.to_be_bytes());
+        let (host, port, consumed) = parse_shadowsocks_request(&data).unwrap();
         assert_eq!(host, "www.google.com");
         assert_eq!(port, 443);
         assert_eq!(consumed, data.len());

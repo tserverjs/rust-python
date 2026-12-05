@@ -533,7 +533,7 @@ fn parse_vless_request(data: &[u8], uuid: &str) -> Option<(String, u16, usize)> 
     None
 }
 
-// Trojan WS: sha224(uuid)(56 hex) + \r\n + cmd(1) + socks5_addr
+// Trojan: 56 字节 hex hash（CRLF 分隔，SOCKS5 地址，无 cmd 字节）
 fn parse_trojan_request(data: &[u8], uuid: &str) -> Option<(String, u16, usize)> {
     if data.len() < 58 {
         return None;
@@ -547,19 +547,27 @@ fn parse_trojan_request(data: &[u8], uuid: &str) -> Option<(String, u16, usize)>
     if data.len() >= offset + 2 && &data[offset..offset + 2] == b"\r\n" {
         offset += 2;
     }
-    // cmd 字节（仅支持 1 = TCP）
     if offset >= data.len() {
         return None;
     }
-    if data[offset] != 1 {
-        return None;
+    // 主流 Xray / v2rayN：hash + CRLF + SOCKS5 地址（无 cmd 字节）。
+    // 直接解析 SOCKS5，成功则返回。
+    if let Some(parsed) = parse_socks5_request(&data[offset..]) {
+        let (host, port, consumed) = parsed;
+        return Some((host, port, offset + consumed));
     }
-    offset += 1;
-    if offset >= data.len() {
-        return None;
+    // 部分实现（v2ray 旧版 WS 传输）：hash + CRLF + cmd(1) + SOCKS5 地址。
+    // 若 SOCKS5 首字节是合法的 TCP cmd(1)，则再往后跳 1 字节重试。
+    if data[offset] == 1 {
+        let off = offset + 1;
+        if off < data.len() {
+            if let Some(parsed) = parse_socks5_request(&data[off..]) {
+                let (host, port, consumed) = parsed;
+                return Some((host, port, off + consumed));
+            }
+        }
     }
-    parse_socks5_request(&data[offset..])
-        .map(|(host, port, consumed)| (host, port, offset + consumed))
+    None
 }
 
 // Trojan 密码校验：支持标准 UUID（带短横线）和无短横线 UUID 两种形式
@@ -2010,12 +2018,11 @@ async fn http_handler(State(state): State<Arc<AppState>>, uri: Uri) -> impl Into
             name_enc
         );
 
-        // Trojan XHTTP — Xray 26 官方推荐的 H2 传输（替代已废弃的无 Flow Trojan+WS），
-        // 绕开 Cloudflare 对 WebSocket 的 100s 空闲限制。H2 数据面由 Cloudflare
-        // 反代层终止，Rust 后端保持现有 WS 数据面。
-        // mode=stream-up：上传一个流式 POST、下载一个 GET，是 XHTTP 的默认双向模式。
+        // Trojan — 与 VMess 走同一条 WS 链路（服务端只实现了 WebSocket 数据面，
+        // 没有 HTTP/2 splithttp 路由，XHTTP 请求到不了服务端 → 握手失败 -1）。
+        // 服务端 Trojan 握手：hash(56) + CRLF + SOCKS5 地址，relay_tcp 明文转发。
         let trojan_url = format!(
-            "trojan://{}@{}:{}?security={}&type=xhttp&host={}&path={}{}&mode=stream-up#{}",
+            "trojan://{}@{}:{}?security={}&type=ws&host={}&path={}{}#{}",
             state.config.uuid,
             domain,
             port,

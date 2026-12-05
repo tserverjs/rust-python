@@ -88,18 +88,12 @@ jobs:
           fi
 
       - name: Publish
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ steps.meta.outputs.tag }}
+          name: ${{ steps.meta.outputs.tag }}
+          body: Automated build from ${{ github.sha }}
+          files: dist/*/*
+          fail_on_asset_upload_error: true
         env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          TAG: ${{ steps.meta.outputs.tag }}
-          SHA: ${{ github.sha }}
-        run: |
-          set -euo pipefail
-          mapfile -t files < <(find dist -type f | sort)
-          echo "Publishing: ${files[@]}"
-          if gh release view "${TAG}" >/dev/null 2>&1; then
-            gh release upload "${TAG}" "${files[@]}" --clobber
-          else
-            gh release create "${TAG}" "${files[@]}" \
-              --title "${TAG}" \
-              --notes "Automated build from ${SHA}"
-          fi
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}

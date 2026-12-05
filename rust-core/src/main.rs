@@ -2,7 +2,7 @@ use std::{
     env,
     net::{IpAddr, TcpListener},
     sync::{Arc, OnceLock},
-    time::Duration,
+    time::{Duration, SystemTime, UNIX_EPOCH},
 };
 use axum::{
     extract::{ws::Message, ws::WebSocket, State, WebSocketUpgrade},
@@ -11,10 +11,28 @@ use axum::{
     routing::get,
     Router,
 };
-use base64::{engine::general_purpose::STANDARD as BASE64, Engine};
+use aes::{
+    cipher::{generic_array::GenericArray, BlockDecrypt, KeyInit},
+    Aes128,
+};
+use aes_gcm::{
+    aead::{Aead, Payload},
+    Aes128Gcm, Nonce,
+};
+use base64::{
+    engine::general_purpose::{STANDARD as BASE64, URL_SAFE_NO_PAD},
+    Engine,
+};
+use crc32fast::hash as crc32;
 use futures::{sink::SinkExt, stream::StreamExt};
+use md5::Md5;
+use rand::random;
 use serde_json::Value;
-use sha2::{Digest, Sha224};
+use sha2::{
+    digest::{ExtendableOutput, Update},
+    Digest, Sha224, Sha256,
+};
+use sha3::Shake128;
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     net::TcpStream,
@@ -416,20 +434,28 @@ fn parse_vless_request(data: &[u8], uuid: &str) -> Option<(String, u16, usize)> 
         .map(|(host, port, consumed)| (host, port, socks5_offset + consumed))
 }
 
-// Trojan WS: sha224(uuid)(56 hex) + \r\n + socks5_addr
+// Trojan WS: sha224(uuid)(56 hex) + \r\n + cmd(1) + socks5_addr
 fn parse_trojan_request(data: &[u8], uuid: &str) -> Option<(String, u16, usize)> {
     if data.len() < 58 {
         return None;
     }
     let received_hash = std::str::from_utf8(&data[..56]).ok()?;
-    let expected = trojan_uuid_hash(uuid);
-    if received_hash != expected {
+    if !trojan_hash_matches(received_hash, uuid) {
+        println!("DEBUG - Trojan hash mismatch, received={}", received_hash);
         return None;
     }
     let mut offset = 56usize;
     if data.len() >= offset + 2 && &data[offset..offset + 2] == b"\r\n" {
         offset += 2;
     }
+    // cmd 字节（仅支持 1 = TCP）
+    if offset >= data.len() {
+        return None;
+    }
+    if data[offset] != 1 {
+        return None;
+    }
+    offset += 1;
     if offset >= data.len() {
         return None;
     }
@@ -437,10 +463,24 @@ fn parse_trojan_request(data: &[u8], uuid: &str) -> Option<(String, u16, usize)>
         .map(|(host, port, consumed)| (host, port, offset + consumed))
 }
 
-fn trojan_uuid_hash(uuid: &str) -> String {
+// Trojan 密码校验：支持标准 UUID（带短横线）和无短横线 UUID 两种形式
+fn trojan_hash_matches(received_hash: &str, uuid: &str) -> bool {
+    // 无短横线 UUID 的 SHA224
+    let stripped = uuid.replace('-', "");
     let mut hasher = Sha224::new();
-    hasher.update(uuid.replace('-', "").as_bytes());
-    hex::encode(hasher.finalize())
+    Digest::update(&mut hasher,stripped.as_bytes());
+    if received_hash == hex::encode(hasher.finalize()) {
+        return true;
+    }
+    // 标准 UUID（带短横线）的 SHA224
+    if uuid != stripped {
+        let mut hasher = Sha224::new();
+        Digest::update(&mut hasher,uuid.as_bytes());
+        if received_hash == hex::encode(hasher.finalize()) {
+            return true;
+        }
+    }
+    false
 }
 
 // Shadowsocks: 直接 socks5_addr
@@ -448,32 +488,554 @@ fn parse_shadowsocks_request(data: &[u8]) -> Option<(String, u16, usize)> {
     parse_socks5_request(data)
 }
 
-// VMESS: ver(1) + uuid(16) + aid(4) + cmd(1) + socks5_addr
-fn parse_vmess_request(data: &[u8], uuid: &str) -> Option<(String, u16, usize)> {
-    if data.len() < 25 || data[0] != 1 {
+// ==================== VMESS AEAD ====================
+
+const VMESS_VERSION: u8 = 1;
+const VMESS_CMD_TCP: u8 = 1;
+const VMESS_SECURITY_AES_GCM: u8 = 3;
+const VMESS_SECURITY_NONE: u8 = 5;
+const VMESS_SECURITY_ZERO: u8 = 6;
+const VM_OPT_CHUNK_MASKING: u8 = 4;
+const VM_OPT_GLOBAL_PADDING: u8 = 8;
+const VM_OPT_AUTH_LEN: u8 = 16;
+const VM_CIPHER_OVERHEAD: usize = 16;
+
+fn sha256_hash(data: &[u8]) -> Vec<u8> {
+    Sha256::digest(data).to_vec()
+}
+
+/// HMAC with an arbitrary hash function (needed for VMess nested KDF).
+fn hmac_with<F>(hash: &F, key: &[u8], data: &[u8]) -> Vec<u8>
+where
+    F: Fn(&[u8]) -> Vec<u8>,
+{
+    let mut key = key.to_vec();
+    if key.len() > 64 {
+        key = hash(&key);
+    }
+    key.resize(64, 0);
+
+    let mut ipad = vec![0x36u8; 64];
+    let mut opad = vec![0x5cu8; 64];
+    for i in 0..64 {
+        ipad[i] ^= key[i];
+        opad[i] ^= key[i];
+    }
+
+    let mut inner = ipad;
+    inner.extend_from_slice(data);
+    let inner_hash = hash(&inner);
+
+    let mut outer = opad;
+    outer.extend_from_slice(&inner_hash);
+    hash(&outer)
+}
+
+/// Nested HMAC chain used by VMess AEAD KDF.
+fn hmac_chain(keys: &[&[u8]], data: &[u8]) -> Vec<u8> {
+    if keys.is_empty() {
+        return sha256_hash(data);
+    }
+    let key = keys[keys.len() - 1];
+    let parent = &keys[..keys.len() - 1];
+    let hash = |input: &[u8]| hmac_chain(parent, input);
+    hmac_with(&hash, key, data)
+}
+
+fn vmess_kdf(key: &[u8], salt: &str, path: &[&[u8]]) -> Vec<u8> {
+    let mut keys: Vec<&[u8]> = Vec::with_capacity(2 + path.len());
+    keys.push(b"VMess AEAD KDF");
+    keys.push(salt.as_bytes());
+    keys.extend_from_slice(path);
+    hmac_chain(&keys, key)
+}
+
+fn vmess_user_key(uuid: &str) -> Option<[u8; 16]> {
+    let uuid = uuid::Uuid::parse_str(uuid).ok()?;
+    let mut hasher = Md5::new();
+    Digest::update(&mut hasher,uuid.as_bytes());
+    Digest::update(&mut hasher,b"c48619fe-8f02-49e0-b9e9-edf763e17e21");
+    let out = hasher.finalize();
+    Some(out.into())
+}
+
+fn aes_gcm_encrypt(key: &[u8], nonce: &[u8], plaintext: &[u8], aad: &[u8]) -> Option<Vec<u8>> {
+    if nonce.len() != 12 {
         return None;
     }
-    let uuid_bytes = match uuid::Uuid::parse_str(uuid) {
-        Ok(u) => *u.as_bytes(),
-        Err(_) => return None,
+    let cipher = Aes128Gcm::new_from_slice(key).ok()?;
+    cipher
+        .encrypt(
+            Nonce::from_slice(nonce),
+            Payload {
+                msg: plaintext,
+                aad,
+            },
+        )
+        .ok()
+}
+
+fn aes_gcm_decrypt(key: &[u8], nonce: &[u8], ciphertext: &[u8], aad: &[u8]) -> Option<Vec<u8>> {
+    if nonce.len() != 12 {
+        return None;
+    }
+    let cipher = Aes128Gcm::new_from_slice(key).ok()?;
+    cipher
+        .decrypt(
+            Nonce::from_slice(nonce),
+            Payload {
+                msg: ciphertext,
+                aad,
+            },
+        )
+        .ok()
+}
+
+fn fnv1a32(data: &[u8]) -> u32 {
+    let mut hash = 0x811c9dc5u32;
+    for byte in data {
+        hash ^= *byte as u32;
+        hash = hash.wrapping_mul(0x01000193);
+    }
+    hash
+}
+
+struct XofStream {
+    reader: Box<dyn std::io::Read + Send>,
+}
+
+impl XofStream {
+    fn new(seed: &[u8]) -> Self {
+        let mut shake = Shake128::default();
+        shake.update(seed);
+        Self {
+            reader: Box::new(shake.finalize_xof()),
+        }
+    }
+
+    fn next_u16(&mut self) -> u16 {
+        let mut bytes = [0u8; 2];
+        self.reader.read_exact(&mut bytes).ok();
+        u16::from_be_bytes(bytes)
+    }
+}
+
+/// Cipher state for one direction of a VMess AEAD stream.
+struct VmessStreamCrypto {
+    key: Vec<u8>,
+    nonce: Vec<u8>,
+    security: u8,
+    option: u8,
+    body_count: u16,
+    length_count: u16,
+    length_key: Vec<u8>,
+    length_nonce: Vec<u8>,
+    xof: Option<XofStream>,
+}
+
+impl VmessStreamCrypto {
+    fn new(key: Vec<u8>, nonce: Vec<u8>, security: u8, option: u8) -> Self {
+        let length_key = vmess_kdf(&key, "auth_len", &[])[..16].to_vec();
+        let length_nonce = nonce[..12].to_vec();
+        let xof = if option & (VM_OPT_CHUNK_MASKING | VM_OPT_GLOBAL_PADDING) != 0 {
+            Some(XofStream::new(&nonce))
+        } else {
+            None
+        };
+        Self {
+            key,
+            nonce,
+            security,
+            option,
+            body_count: 0,
+            length_count: 0,
+            length_key,
+            length_nonce,
+            xof,
+        }
+    }
+
+    fn body_nonce(&mut self) -> [u8; 12] {
+        let mut nonce = [0u8; 12];
+        nonce[..2].copy_from_slice(&self.body_count.to_be_bytes());
+        nonce[2..].copy_from_slice(&self.nonce[2..12]);
+        self.body_count = self.body_count.wrapping_add(1);
+        nonce
+    }
+
+    fn length_nonce(&mut self) -> [u8; 12] {
+        let mut nonce = [0u8; 12];
+        nonce[..2].copy_from_slice(&self.length_count.to_be_bytes());
+        nonce[2..].copy_from_slice(&self.length_nonce[2..12]);
+        self.length_count = self.length_count.wrapping_add(1);
+        nonce
+    }
+
+    fn wrap_chunk(&mut self, plaintext: &[u8]) -> Option<Vec<u8>> {
+        let payload = if self.security == VMESS_SECURITY_AES_GCM {
+            let nonce = self.body_nonce();
+            aes_gcm_encrypt(&self.key, &nonce, plaintext, &[])?
+        } else {
+            plaintext.to_vec()
+        };
+
+        let mut padding = 0usize;
+        let mut length = payload.len();
+
+        if self.option & VM_OPT_AUTH_LEN != 0 {
+            if let Some(xof) = self.xof.as_mut() {
+                if self.option & VM_OPT_GLOBAL_PADDING != 0 {
+                    padding = (xof.next_u16() % 64) as usize;
+                }
+            }
+            let stored = payload
+                .len()
+                .checked_add(padding)?
+                .checked_sub(VM_CIPHER_OVERHEAD)? as u16;
+            let nonce = self.length_nonce();
+            let mut out = aes_gcm_encrypt(&self.length_key, &nonce, &stored.to_be_bytes(), &[])?;
+            out.extend_from_slice(&payload);
+            for _ in 0..padding {
+                out.push(random::<u8>());
+            }
+            return Some(out);
+        }
+
+        if let Some(xof) = self.xof.as_mut() {
+            if self.option & VM_OPT_GLOBAL_PADDING != 0 {
+                padding = (xof.next_u16() % 64) as usize;
+                length += padding;
+            }
+            if self.option & VM_OPT_CHUNK_MASKING != 0 {
+                let mask = xof.next_u16();
+                length ^= mask as usize;
+            }
+        }
+
+        let mut out = (length as u16).to_be_bytes().to_vec();
+        out.extend_from_slice(&payload);
+        for _ in 0..padding {
+            out.push(random::<u8>());
+        }
+        Some(out)
+    }
+
+    async fn read_chunk<S>(&mut self, stream: &mut S) -> Option<Vec<u8>>
+    where
+        S: AsyncByteReader,
+    {
+        let mut length = if self.option & VM_OPT_AUTH_LEN != 0 {
+            let block = stream.read_exact(2 + VM_CIPHER_OVERHEAD).await?;
+            let nonce = self.length_nonce();
+            let plain = aes_gcm_decrypt(&self.length_key, &nonce, &block, &[])?;
+            if plain.len() != 2 {
+                return None;
+            }
+            u16::from_be_bytes([plain[0], plain[1]]) as usize + VM_CIPHER_OVERHEAD
+        } else {
+            let bytes = stream.read_exact(2).await?;
+            u16::from_be_bytes([bytes[0], bytes[1]]) as usize
+        };
+
+        let mut padding = 0usize;
+        if let Some(xof) = self.xof.as_mut() {
+            if self.option & VM_OPT_GLOBAL_PADDING != 0 {
+                padding = (xof.next_u16() % 64) as usize;
+            }
+            if self.option & VM_OPT_AUTH_LEN == 0 && self.option & VM_OPT_CHUNK_MASKING != 0 {
+                let mask = xof.next_u16();
+                length ^= mask as usize;
+            }
+        }
+
+        // VMess 客户端用一个“空认证块”表示流结束：长度恰好等于认证开销 + padding。
+        let overhead = if self.security == VMESS_SECURITY_AES_GCM {
+            VM_CIPHER_OVERHEAD
+        } else {
+            0
+        };
+        if length == overhead + padding {
+            return None;
+        }
+        let data_len = length.checked_sub(padding)?;
+        let payload = stream.read_exact(data_len).await?;
+        if padding > 0 {
+            let _ = stream.read_exact(padding).await?;
+        }
+
+        if self.security == VMESS_SECURITY_AES_GCM {
+            let nonce = self.body_nonce();
+            aes_gcm_decrypt(&self.key, &nonce, &payload, &[])
+        } else if matches!(self.security, VMESS_SECURITY_NONE | VMESS_SECURITY_ZERO) {
+            Some(payload)
+        } else {
+            None
+        }
+    }
+}
+
+trait AsyncByteReader {
+    fn read_exact(&mut self, len: usize) -> impl std::future::Future<Output = Option<Vec<u8>>>;
+}
+
+type WsReceiver = futures::stream::SplitStream<WebSocket>;
+type WsSender = futures::stream::SplitSink<WebSocket, Message>;
+
+struct WsByteStream {
+    receiver: WsReceiver,
+    buf: Vec<u8>,
+    pos: usize,
+}
+
+impl WsByteStream {
+    fn new(receiver: WsReceiver, initial: Vec<u8>) -> Self {
+        Self {
+            receiver,
+            buf: initial,
+            pos: 0,
+        }
+    }
+}
+
+impl AsyncByteReader for WsByteStream {
+    async fn read_exact(&mut self, len: usize) -> Option<Vec<u8>> {
+        let mut out = Vec::with_capacity(len);
+        while out.len() < len {
+            if self.pos < self.buf.len() {
+                let take = (len - out.len()).min(self.buf.len() - self.pos);
+                out.extend_from_slice(&self.buf[self.pos..self.pos + take]);
+                self.pos += take;
+                continue;
+            }
+
+            match self.receiver.next().await {
+                Some(Ok(Message::Binary(data))) => {
+                    self.buf = data.to_vec();
+                    self.pos = 0;
+                }
+                Some(Ok(Message::Text(data))) => {
+                    self.buf = data.into_bytes();
+                    self.pos = 0;
+                }
+                Some(Ok(Message::Ping(_))) | Some(Ok(Message::Pong(_))) => continue,
+                Some(Ok(Message::Close(_))) | Some(Err(_)) | None => return None,
+            }
+        }
+        Some(out)
+    }
+}
+
+struct VmessConnection {
+    host: String,
+    port: u16,
+    response_header: u8,
+    option: u8,
+    security: u8,
+    request_crypto: VmessStreamCrypto,
+    response_key: Vec<u8>,
+    response_nonce: Vec<u8>,
+}
+
+fn parse_vmess_addr(data: &[u8], offset: &mut usize) -> Option<(String, u16)> {
+    if *offset >= data.len() {
+        return None;
+    }
+    let atyp = data[*offset];
+    *offset += 1;
+    let host = match atyp {
+        1 => {
+            if *offset + 4 > data.len() {
+                return None;
+            }
+            let ip = format!(
+                "{}.{}.{}.{}",
+                data[*offset],
+                data[*offset + 1],
+                data[*offset + 2],
+                data[*offset + 3]
+            );
+            *offset += 4;
+            ip
+        }
+        2 => {
+            if *offset >= data.len() {
+                return None;
+            }
+            let len = data[*offset] as usize;
+            *offset += 1;
+            if *offset + len > data.len() {
+                return None;
+            }
+            let domain = String::from_utf8_lossy(&data[*offset..*offset + len]).to_string();
+            *offset += len;
+            domain
+        }
+        3 => {
+            if *offset + 16 > data.len() {
+                return None;
+            }
+            let mut ip = String::new();
+            for i in 0..8 {
+                if i > 0 {
+                    ip.push(':');
+                }
+                ip.push_str(&format!(
+                    "{:02x}{:02x}",
+                    data[*offset + i * 2],
+                    data[*offset + i * 2 + 1]
+                ));
+            }
+            *offset += 16;
+            ip
+        }
+        _ => return None,
     };
-    if data[1..17] != uuid_bytes {
+
+    if *offset + 2 > data.len() {
         return None;
     }
-    let cmd_offset = 21usize;
-    if cmd_offset >= data.len() {
+    let port = u16::from_be_bytes([data[*offset], data[*offset + 1]]);
+    *offset += 2;
+    Some((host, port))
+}
+
+async fn parse_vmess_aead<R>(stream: &mut R, uuid: &str) -> Option<VmessConnection>
+where
+    R: AsyncByteReader,
+{
+    let user_key = vmess_user_key(uuid)?;
+
+    let auth_id = stream.read_exact(16).await?;
+    let auth_key = vmess_kdf(&user_key, "AES Auth ID Encryption", &[]);
+    let aes = Aes128::new_from_slice(&auth_key[..16]).ok()?;
+    let mut block = GenericArray::clone_from_slice(&auth_id);
+    aes.decrypt_block(&mut block);
+    let decoded: [u8; 16] = block.into();
+
+    if crc32(&decoded[..12]) != u32::from_be_bytes([decoded[12], decoded[13], decoded[14], decoded[15]])
+    {
         return None;
     }
-    if data[cmd_offset] != 1 {
-        // 仅支持 cmd=1 (TCP)
+    let timestamp = i64::from_be_bytes([
+        decoded[0], decoded[1], decoded[2], decoded[3], decoded[4], decoded[5], decoded[6],
+        decoded[7],
+    ]);
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .ok()?
+        .as_secs() as i64;
+    if (timestamp - now).abs() > 120 {
         return None;
     }
-    let socks5_offset = cmd_offset + 1;
-    if socks5_offset >= data.len() {
+
+    let len_block = stream.read_exact(2 + VM_CIPHER_OVERHEAD).await?;
+    let connection_nonce = stream.read_exact(8).await?;
+    let path = vec![auth_id.as_slice(), connection_nonce.as_slice()];
+    let len_key =
+        vmess_kdf(&user_key, "VMess Header AEAD Key_Length", &path)[..16].to_vec();
+    let len_nonce =
+        vmess_kdf(&user_key, "VMess Header AEAD Nonce_Length", &path)[..12].to_vec();
+    let len_plain = aes_gcm_decrypt(&len_key, &len_nonce, &len_block, &auth_id)?;
+    if len_plain.len() != 2 {
         return None;
     }
-    parse_socks5_request(&data[socks5_offset..])
-        .map(|(host, port, consumed)| (host, port, socks5_offset + consumed))
+    let header_len = u16::from_be_bytes([len_plain[0], len_plain[1]]) as usize;
+    if !(38..=4096).contains(&header_len) {
+        return None;
+    }
+
+    let header_key = vmess_kdf(
+        &user_key,
+        "VMess Header AEAD Key",
+        &path,
+    )[..16]
+        .to_vec();
+    let header_nonce = vmess_kdf(
+        &user_key,
+        "VMess Header AEAD Nonce",
+        &path,
+    )[..12]
+        .to_vec();
+
+    let encrypted_header = stream.read_exact(header_len + VM_CIPHER_OVERHEAD).await?;
+    let header = aes_gcm_decrypt(
+        &header_key,
+        &header_nonce,
+        &encrypted_header,
+        &auth_id,
+    )?;
+
+    if header.len() < 42 || header[0] != VMESS_VERSION {
+        return None;
+    }
+    if header[37] != VMESS_CMD_TCP {
+        return None;
+    }
+    let security = header[35] & 0x0f;
+    if !matches!(
+        security,
+        VMESS_SECURITY_AES_GCM | VMESS_SECURITY_NONE | VMESS_SECURITY_ZERO
+    ) {
+        return None;
+    }
+
+    let request_nonce = header[1..17].to_vec();
+    let request_key = header[17..33].to_vec();
+    let response_header = header[33];
+    let option = header[34];
+    let padding_len = (header[35] >> 4) as usize;
+
+    let mut offset = 38usize;
+    let (host, port) = parse_vmess_addr(&header, &mut offset)?;
+    offset += padding_len;
+    if offset + 4 > header.len() {
+        return None;
+    }
+    if u32::from_be_bytes([
+        header[offset],
+        header[offset + 1],
+        header[offset + 2],
+        header[offset + 3],
+    ]) != fnv1a32(&header[..offset])
+    {
+        return None;
+    }
+
+    let response_key = sha256_hash(&request_key)[..16].to_vec();
+    let response_nonce = sha256_hash(&request_nonce)[..16].to_vec();
+
+    Some(VmessConnection {
+        host,
+        port,
+        response_header,
+        option,
+        security,
+        request_crypto: VmessStreamCrypto::new(request_key, request_nonce, security, option),
+        response_key,
+        response_nonce,
+    })
+}
+
+fn build_vmess_response(conn: &VmessConnection) -> Option<Vec<u8>> {
+    let len_key = vmess_kdf(&conn.response_key, "AEAD Resp Header Len Key", &[]);
+    let len_nonce = vmess_kdf(&conn.response_nonce, "AEAD Resp Header Len IV", &[]);
+    let mut out = aes_gcm_encrypt(
+        &len_key[..16],
+        &len_nonce[..12],
+        &4u16.to_be_bytes(),
+        &[],
+    )?;
+
+    let header_key = vmess_kdf(&conn.response_key, "AEAD Resp Header Key", &[]);
+    let header_nonce = vmess_kdf(&conn.response_nonce, "AEAD Resp Header IV", &[]);
+    let plain = [conn.response_header, conn.option, 0u8, 0u8];
+    out.extend_from_slice(&aes_gcm_encrypt(
+        &header_key[..16],
+        &header_nonce[..12],
+        &plain,
+        &[],
+    )?);
+    Some(out)
 }
 
 // ==================== TCP 转发 ====================
@@ -587,6 +1149,113 @@ async fn relay_tcp(ws: WebSocket, host: String, port: u16, rest_data: &[u8]) {
     // 连接结束（reply 持有 sender，此时已 drop）
 }
 
+async fn relay_vmess(mut sender: WsSender, mut stream: WsByteStream, conn: VmessConnection) {
+    let response = match build_vmess_response(&conn) {
+        Some(bytes) => bytes,
+        None => {
+            let _ = sender.close().await;
+            return;
+        }
+    };
+
+    let VmessConnection {
+        host,
+        port,
+        option,
+        security,
+        mut request_crypto,
+        response_key,
+        response_nonce,
+        ..
+    } = conn;
+
+    if is_blocked_domain(&host) {
+        println!("DEBUG - Blocked domain: {}", host);
+        let _ = sender.close().await;
+        return;
+    }
+
+    let resolved = resolve_host(&host).await;
+    println!("DEBUG - VMESS connecting {} -> {}:{}", host, resolved, port);
+    let mut tcp = match timeout(
+        Duration::from_secs(5),
+        TcpStream::connect((resolved.as_str(), port)),
+    )
+    .await
+    {
+        Ok(Ok(s)) => s,
+        Ok(Err(e)) => {
+            println!("DEBUG - VMESS TCP connect failed: {}:{} err={}", host, port, e);
+            let _ = sender.close().await;
+            return;
+        }
+        Err(_) => {
+            println!("DEBUG - VMESS TCP connect timeout: {}:{}", host, port);
+            let _ = sender.close().await;
+            return;
+        }
+    };
+    let _ = tcp.set_nodelay(true);
+
+    if sender.send(Message::Binary(response)).await.is_err() {
+        return;
+    }
+
+    let mut response_crypto = VmessStreamCrypto::new(response_key, response_nonce, security, option);
+
+    let (mut tcp_read, mut tcp_write) = tcp.split();
+    let (tx, mut rx) = tokio::sync::mpsc::channel::<Message>(32);
+    let tx2 = tx.clone();
+    drop(tx);
+
+    let reply = async move {
+        while let Some(msg) = rx.recv().await {
+            if sender.send(msg).await.is_err() {
+                break;
+            }
+        }
+    };
+
+    let forward = async move {
+        while let Some(chunk) = request_crypto.read_chunk(&mut stream).await {
+            if chunk.is_empty() {
+                continue;
+            }
+            if tcp_write.write_all(&chunk).await.is_err() {
+                break;
+            }
+        }
+        let _ = tcp_write.shutdown().await;
+    };
+
+    let tcp_to_ws = async move {
+        let mut buf = vec![0u8; 8192];
+        loop {
+            match tcp_read.read(&mut buf).await {
+                Ok(0) => break,
+                Ok(n) => match response_crypto.wrap_chunk(&buf[..n]) {
+                    Some(frame) => {
+                        if tx2.send(Message::Binary(frame)).await.is_err() {
+                            break;
+                        }
+                    }
+                    None => break,
+                },
+                Err(e) => {
+                    println!("DEBUG - VMESS TCP read error: {}", e);
+                    break;
+                }
+            }
+        }
+        // 发送 VMess 结束标记（空的 AEAD 块），否则客户端可能一直等待 EOF。
+        if let Some(frame) = response_crypto.wrap_chunk(&[]) {
+            let _ = tx2.send(Message::Binary(frame)).await;
+        }
+    };
+
+    let _ = tokio::join!(forward, tcp_to_ws, reply);
+}
+
 // ==================== WebSocket Handler ====================
 
 async fn handle_socket(socket: WebSocket, state: Arc<AppState>) {
@@ -596,7 +1265,7 @@ async fn handle_socket(socket: WebSocket, state: Arc<AppState>) {
     let first_msg_timeout = Duration::from_secs(5);
     let next_msg_timeout = Duration::from_millis(200);
 
-    'outer: loop {
+    loop {
         let next = match timeout(
             if buf.is_empty() {
                 first_msg_timeout
@@ -625,97 +1294,49 @@ async fn handle_socket(socket: WebSocket, state: Arc<AppState>) {
             }
         }
 
-        // VMESS: 首字节 1
-        if total_len >= 25 {
-            if let Some((host, port, consumed)) =
-                parse_vmess_request(&buf, &state.config.uuid)
-            {
-                let rest = buf[consumed..].to_vec();
-                println!("DEBUG - VMESS auth OK, target={}:{}", host, port);
-                let ws = sender.reunite(receiver).unwrap();
-                relay_tcp(ws, host, port, &rest).await;
-                return;
-            }
-        }
-
         // Trojan: 56 字节 hex hash
         if total_len >= 58 {
             if let Some((host, port, consumed)) =
                 parse_trojan_request(&buf, &state.config.uuid)
             {
                 let rest = buf[consumed..].to_vec();
-                println!(
-                    "DEBUG - Trojan auth OK, target={}:{}",
-                    host, port
-                );
+                println!("DEBUG - Trojan auth OK, target={}:{}", host, port);
                 let ws = sender.reunite(receiver).unwrap();
                 relay_tcp(ws, host, port, &rest).await;
                 return;
             }
         }
 
-        // Shadowsocks: 首字节 1/3/4（仅当以上都不匹配时）
-        if !buf.is_empty() && [1u8, 3, 4].contains(&buf[0]) {
+        // Shadowsocks: 仅 7 字节 IPv4（避免与 58+ 字节的 Trojan hash 冲突）
+        if total_len == 7 && [1u8, 3, 4].contains(&buf[0]) {
             if let Some((host, port, consumed)) = parse_shadowsocks_request(&buf) {
                 let rest = buf[consumed..].to_vec();
                 println!("DEBUG - SS target={}:{}", host, port);
                 let ws = sender.reunite(receiver).unwrap();
                 relay_tcp(ws, host, port, &rest).await;
                 return;
+            }
+        }
+
+        // VMess AEAD: 完整的握手头至少需要 100 字节
+        if total_len >= 100 {
+            let mut stream = WsByteStream::new(receiver, buf);
+            match parse_vmess_aead(&mut stream, &state.config.uuid).await {
+                Some(conn) => {
+                    println!("DEBUG - VMESS AEAD auth OK, target={}:{}", conn.host, conn.port);
+                    relay_vmess(sender, stream, conn).await;
+                    return;
+                }
+                None => {
+                    println!("DEBUG - VMESS AEAD handshake failed");
+                    return;
+                }
             }
         }
 
         if total_len >= 32768 {
             println!("DEBUG - WS payload too large, aborting");
-            break 'outer;
-        }
-    }
-
-    // 最终判定
-    if !buf.is_empty() {
-        let total_len = buf.len();
-        if total_len >= 19 && buf[0] == 0 {
-            if let Some((host, port, consumed)) = parse_vless_request(&buf, &state.config.uuid) {
-                let rest = buf[consumed..].to_vec();
-                println!("DEBUG - VLESS auth OK, target={}:{}", host, port);
-                let ws = sender.reunite(receiver).unwrap();
-                relay_tcp(ws, host, port, &rest).await;
-                return;
-            }
-        }
-        if total_len >= 25 {
-            if let Some((host, port, consumed)) =
-                parse_vmess_request(&buf, &state.config.uuid)
-            {
-                let rest = buf[consumed..].to_vec();
-                println!("DEBUG - VMESS auth OK, target={}:{}", host, port);
-                let ws = sender.reunite(receiver).unwrap();
-                relay_tcp(ws, host, port, &rest).await;
-                return;
-            }
-        }
-        if total_len >= 58 {
-            if let Some((host, port, consumed)) =
-                parse_trojan_request(&buf, &state.config.uuid)
-            {
-                let rest = buf[consumed..].to_vec();
-                println!(
-                    "DEBUG - Trojan auth OK, target={}:{}",
-                    host, port
-                );
-                let ws = sender.reunite(receiver).unwrap();
-                relay_tcp(ws, host, port, &rest).await;
-                return;
-            }
-        }
-        if !buf.is_empty() && [1u8, 3, 4].contains(&buf[0]) {
-            if let Some((host, port, consumed)) = parse_shadowsocks_request(&buf) {
-                let rest = buf[consumed..].to_vec();
-                println!("DEBUG - SS target={}:{}", host, port);
-                let ws = sender.reunite(receiver).unwrap();
-                relay_tcp(ws, host, port, &rest).await;
-                return;
-            }
+            break;
         }
     }
 
@@ -735,6 +1356,19 @@ async fn ws_handler(
         return (axum::http::StatusCode::NOT_FOUND, "Not Found\n").into_response();
     }
     ws.on_upgrade(move |socket| handle_socket(socket, state))
+}
+
+fn percent_encode(data: &[u8]) -> String {
+    let mut out = String::with_capacity(data.len());
+    for byte in data {
+        match *byte {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
+                out.push(*byte as char)
+            }
+            other => out.push_str(&format!("%{:02X}", other)),
+        }
+    }
+    out
 }
 
 // ==================== HTTP Handler ====================
@@ -774,49 +1408,55 @@ async fn http_handler(State(state): State<Arc<AppState>>, uri: Uri) -> impl Into
             format!("{}-{}", state.config.name, isp)
         };
 
-        let ss_tls_param = if tls_param == "tls" { "tls;" } else { "" };
+        let name_enc = percent_encode(name_part.as_bytes());
+        let host_enc = percent_encode(domain.as_bytes());
+        let path_enc = percent_encode(format!("/{}", state.config.ws_path).as_bytes());
 
         // VLESS WS
         let vless_url = format!(
-            "vless://{}@{}:{}?encryption=none&security={}&sni={}&fp=chrome&alpn=http%2F1.1&type=ws&host={}&path=%2F{}#{}",
+            "vless://{}@{}:{}?encryption=none&security={}&sni={}&fp=chrome&type=ws&path={}#{}",
             state.config.uuid,
             domain,
             port,
             tls_param,
-            domain,
-            domain,
-            state.config.ws_path,
-            name_part
+            host_enc,
+            path_enc,
+            name_enc
         );
 
         // Trojan WS
         let trojan_url = format!(
-            "trojan://{}@{}:{}?security={}&sni={}&fp=chrome&type=ws&host={}&path=%2F{}#{}",
+            "trojan://{}@{}:{}?security={}&sni={}&fp=chrome&type=ws&path={}#{}",
             state.config.uuid,
             domain,
             port,
             tls_param,
-            domain,
-            domain,
-            state.config.ws_path,
-            name_part
+            host_enc,
+            path_enc,
+            name_enc
         );
 
         // Shadowsocks (v2ray-plugin + websocket)
-        let ss_method_password = BASE64.encode(format!("none:{}", state.config.uuid));
+        // plugin 选项整体必须做 URL 编码，分号不能直接出现在 query 中。
+        let mut plugin = format!(
+            "v2ray-plugin;mode=websocket;host={};path=/{};",
+            domain, state.config.ws_path
+        );
+        if tls_param == "tls" {
+            plugin.push_str(&format!("tls;sni={};", domain));
+        }
+        plugin.push_str("skip-cert-verify=true;mux=0");
+        let ss_method_password = URL_SAFE_NO_PAD.encode(format!("none:{}", state.config.uuid));
         let ss_url = format!(
-            "ss://{}@{}:{}?plugin=v2ray-plugin;mode%3Dwebsocket;host%3D{};path%3D%2F{};{}sni%3D{};skip-cert-verify%3Dtrue;mux%3D0#{}",
+            "ss://{}@{}:{}?plugin={}#{}",
             ss_method_password,
             domain,
             port,
-            domain,
-            state.config.ws_path,
-            ss_tls_param,
-            domain,
-            name_part
+            percent_encode(plugin.as_bytes()),
+            name_enc
         );
 
-        // VMESS WS
+        // VMESS WS: 服务端实现 VMess AEAD，只通告 AES-128-GCM 以匹配服务端能力。
         let vmess_json = serde_json::json!({
             "v": "2",
             "ps": name_part,
@@ -824,20 +1464,20 @@ async fn http_handler(State(state): State<Arc<AppState>>, uri: Uri) -> impl Into
             "port": port.to_string(),
             "id": &state.config.uuid,
             "aid": "0",
-            "scy": "auto",
+            "scy": "aes-128-gcm",
             "net": "ws",
             "type": "none",
             "host": &domain,
             "path": format!("/{}", state.config.ws_path),
-            "tls": tls_param,
-            "sni": &domain
+            "tls": if tls_param == "tls" { "tls" } else { "" },
+            "sni": if tls_param == "tls" { &domain } else { "" }
         });
         let vmess_url = format!("vmess://{}", BASE64.encode(vmess_json.to_string()));
 
         let node_list = vec![vless_url, trojan_url, ss_url, vmess_url];
         let subscription = node_list.join("\n");
 
-        return BASE64.encode(subscription).into_response();
+        return BASE64.encode(format!("{}\n", subscription)).into_response();
     }
 
     (axum::http::StatusCode::NOT_FOUND, "Not Found\n").into_response()
@@ -934,4 +1574,149 @@ async fn main() {
         })
         .await
         .ok();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use aes::cipher::BlockEncrypt;
+
+    const TEST_UUID: &str = "d342d11e-d424-4583-b36e-524ab1f0afa4";
+
+    struct VecReader {
+        data: Vec<u8>,
+        pos: usize,
+    }
+
+    impl VecReader {
+        fn new(data: Vec<u8>) -> Self {
+            Self { data, pos: 0 }
+        }
+    }
+
+    impl AsyncByteReader for VecReader {
+        async fn read_exact(&mut self, len: usize) -> Option<Vec<u8>> {
+            if self.pos + len > self.data.len() {
+                return None;
+            }
+            let out = self.data[self.pos..self.pos + len].to_vec();
+            self.pos += len;
+            Some(out)
+        }
+    }
+
+    fn build_vmess_handshake(option: u8, security: u8) -> Vec<u8> {
+        let key = vmess_user_key(TEST_UUID).unwrap();
+        let timestamp = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_secs() as i64;
+
+        let mut auth_plain = [0u8; 16];
+        auth_plain[..8].copy_from_slice(&timestamp.to_be_bytes());
+        let checksum = crc32(&auth_plain[..12]).to_be_bytes();
+        auth_plain[12..].copy_from_slice(&checksum);
+        let auth_key = vmess_kdf(&key, "AES Auth ID Encryption", &[]);
+        let aes = Aes128::new_from_slice(&auth_key[..16]).unwrap();
+        let mut auth_block = GenericArray::clone_from_slice(&auth_plain);
+        aes.encrypt_block(&mut auth_block);
+        let auth_id = auth_block.to_vec();
+
+        let request_nonce = [9u8; 16];
+        let request_key = [7u8; 16];
+        let connection_nonce = [1u8, 2, 3, 4, 5, 6, 7, 8];
+
+        let mut header = Vec::new();
+        header.push(VMESS_VERSION);
+        header.extend_from_slice(&request_nonce);
+        header.extend_from_slice(&request_key);
+        header.push(0x42);
+        header.push(option);
+        header.push(security);
+        header.push(0);
+        header.push(VMESS_CMD_TCP);
+        header.extend_from_slice(&[1, 127, 0, 0, 1, 0, 80]);
+        header.extend_from_slice(&fnv1a32(&header).to_be_bytes());
+
+        let len_key = vmess_kdf(
+            &key,
+            "VMess Header AEAD Key_Length",
+            &[&auth_id, &connection_nonce],
+        );
+        let len_nonce = vmess_kdf(
+            &key,
+            "VMess Header AEAD Nonce_Length",
+            &[&auth_id, &connection_nonce],
+        );
+        let encrypted_len = aes_gcm_encrypt(
+            &len_key[..16],
+            &len_nonce[..12],
+            &(header.len() as u16).to_be_bytes(),
+            &auth_id,
+        )
+        .unwrap();
+
+        let header_key = vmess_kdf(
+            &key,
+            "VMess Header AEAD Key",
+            &[&auth_id, &connection_nonce],
+        );
+        let header_nonce = vmess_kdf(
+            &key,
+            "VMess Header AEAD Nonce",
+            &[&auth_id, &connection_nonce],
+        );
+        let encrypted_header =
+            aes_gcm_encrypt(&header_key[..16], &header_nonce[..12], &header, &auth_id).unwrap();
+
+        let mut out = auth_id;
+        out.extend_from_slice(&encrypted_len);
+        out.extend_from_slice(&connection_nonce);
+        out.extend_from_slice(&encrypted_header);
+        out
+    }
+
+    #[tokio::test]
+    async fn vmess_aead_handshake_parses() {
+        let option = 1u8 | 4 | 8;
+        let security = VMESS_SECURITY_AES_GCM;
+        let mut reader = VecReader::new(build_vmess_handshake(option, security));
+        let conn = parse_vmess_aead(&mut reader, TEST_UUID).await.unwrap();
+        assert_eq!(conn.host, "127.0.0.1");
+        assert_eq!(conn.port, 80);
+        assert_eq!(conn.response_header, 0x42);
+        assert_eq!(conn.option, option);
+        assert_eq!(conn.security, security);
+        assert!(build_vmess_response(&conn).unwrap().len() >= 38);
+    }
+
+    #[tokio::test]
+    async fn vmess_body_chunks_roundtrip() {
+        let option = 1u8 | 4 | 8;
+        let key = vec![3u8; 16];
+        let nonce = vec![5u8; 16];
+
+        let mut writer = VmessStreamCrypto::new(
+            key.clone(),
+            nonce.clone(),
+            VMESS_SECURITY_AES_GCM,
+            option,
+        );
+        let mut wire = Vec::new();
+        for payload in [b"hello", b"world"] {
+            wire.extend_from_slice(&writer.wrap_chunk(payload).unwrap());
+        }
+
+        let mut reader = VecReader::new(wire);
+        let mut crypto =
+            VmessStreamCrypto::new(key, nonce, VMESS_SECURITY_AES_GCM, option);
+        assert_eq!(
+            crypto.read_chunk(&mut reader).await.unwrap(),
+            b"hello".to_vec()
+        );
+        assert_eq!(
+            crypto.read_chunk(&mut reader).await.unwrap(),
+            b"world".to_vec()
+        );
+    }
 }

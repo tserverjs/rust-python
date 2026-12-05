@@ -29,3 +29,6 @@ Thumbs.db
 # Env
 .env
 .env.*
+
+# WorkBuddy local data
+.workbuddy/

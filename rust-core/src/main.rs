@@ -839,12 +839,13 @@ struct VmessConnection {
     response_nonce: Vec<u8>,
 }
 
-fn parse_vmess_addr(data: &[u8], offset: &mut usize) -> Option<(String, u16)> {
+/// 只解析 VMess 头部中的地址部分（不含端口），返回 host 并推进 offset。
+/// 地址类型（v2ray/sing-vmess AddressSerializer）：1=IPv4, 2=域名(Fqdn), 3=IPv6。
+/// 注意与 SOCKS5 的 1=IPv4,3=域名,4=IPv6 不同！
+fn parse_vmess_host_only(data: &[u8], offset: &mut usize) -> Option<String> {
     if *offset >= data.len() {
         return None;
     }
-    // VMess 头部内的地址类型（v2ray/sing-vmess AddressSerializer）：
-    // 1=IPv4, 2=域名(Fqdn), 3=IPv6。注意与 SOCKS5 的 1=IPv4,3=域名,4=IPv6 不同！
     let atyp = data[*offset];
     *offset += 1;
     let host = match atyp {
@@ -896,12 +897,80 @@ fn parse_vmess_addr(data: &[u8], offset: &mut usize) -> Option<(String, u16)> {
         _ => return None,
     };
 
-    if *offset + 2 > data.len() {
+    Some(host)
+}
+
+/// 经典 v2ray-core 布局：地址在前、端口在后（AddressThenPort）。
+/// 返回 (host, port, checksum 起始偏移)。
+fn parse_vmess_addr_then_port(header: &[u8], padding_len: usize) -> Option<(String, u16, usize)> {
+    let mut offset = 38usize;
+    let host = parse_vmess_host_only(header, &mut offset)?;
+    if offset + 2 > header.len() {
         return None;
     }
-    let port = u16::from_be_bytes([data[*offset], data[*offset + 1]]);
-    *offset += 2;
-    Some((host, port))
+    let port = u16::from_be_bytes([header[offset], header[offset + 1]]);
+    offset += 2;
+    let checksum_pos = offset + padding_len;
+    Some((host, port, checksum_pos))
+}
+
+/// Xray / sing-vmess 布局（v2rayN 等现代内核）：端口在前、地址在后（M.PortThenAddress()）。
+/// 返回 (host, port, checksum 起始偏移)。
+fn parse_vmess_port_then_addr(header: &[u8], padding_len: usize) -> Option<(String, u16, usize)> {
+    let mut offset = 38usize;
+    if offset + 2 > header.len() {
+        return None;
+    }
+    let port = u16::from_be_bytes([header[offset], header[offset + 1]]);
+    offset += 2;
+    let host = parse_vmess_host_only(header, &mut offset)?;
+    let checksum_pos = offset + padding_len;
+    Some((host, port, checksum_pos))
+}
+
+/// 解析 VMess 请求头中的目标地址与端口。
+/// 兼容两种布局：Xray/sing-vmess 的「端口在前」与经典 v2ray-core 的「地址在前」。
+/// 用头部末尾的 FNV1a checksum 判定哪个布局正确；若 checksum 因客户端实现差异
+/// 都不匹配，则默认采用「端口在前」（当前主流客户端 v2rayN/Xray 均使用此布局）。
+fn parse_vmess_target(header: &[u8], padding_len: usize) -> Option<(String, u16, usize)> {
+    let layouts: [(&str, fn(&[u8], usize) -> Option<(String, u16, usize)>); 2] = [
+        ("port-first", parse_vmess_port_then_addr),
+        ("addr-first", parse_vmess_addr_then_port),
+    ];
+
+    let mut fallback: Option<(String, u16, usize)> = None;
+    for (name, parser) in layouts {
+        let Some((host, port, cpos)) = parser(header, padding_len) else {
+            continue;
+        };
+        if cpos + 4 <= header.len() {
+            let stored = u32::from_be_bytes([
+                header[cpos],
+                header[cpos + 1],
+                header[cpos + 2],
+                header[cpos + 3],
+            ]);
+            let computed = fnv1a32(&header[..cpos]);
+            if stored == computed {
+                println!(
+                    "DEBUG - VMESS target via {} checksum OK: {}:{} (checksum_off={})",
+                    name, host, port, cpos
+                );
+                return Some((host, port, cpos));
+            }
+        }
+        // 端口在前是主流布局，作为首选回退。
+        if fallback.is_none() {
+            fallback = Some((host, port, cpos));
+        }
+    }
+    if let Some((ref host, port, cpos)) = fallback {
+        println!(
+            "DEBUG - VMESS target via fallback (checksum mismatch): {}:{} (checksum_off={})",
+            host, port, cpos
+        );
+    }
+    fallback
 }
 
 async fn parse_vmess_aead<R>(stream: &mut R, uuid: &str) -> Option<VmessConnection>
@@ -1015,15 +1084,13 @@ where
     let option = header[34];
     let padding_len = (header[35] >> 4) as usize;
 
-    let mut offset = 38usize;
-    let (host, port) = match parse_vmess_addr(&header, &mut offset) {
+    let (host, port, offset) = match parse_vmess_target(&header, padding_len) {
         Some(v) => v,
         None => {
             println!("DEBUG - VMESS addr parse failed (atyp={})", header[38]);
             return None;
         }
     };
-    offset += padding_len;
     if offset + 4 > header.len() {
         println!(
             "DEBUG - VMESS header too short for checksum (offset={}, len={})",
@@ -1686,6 +1753,78 @@ mod tests {
         build_vmess_handshake_with_key(option, security, vmess_user_key(TEST_UUID).unwrap())
     }
 
+    /// port-first 布局（Xray/sing-vmess，v2rayN 内核）：端口在前、域名在后。
+    /// 地址字节取自真实抓包 header: [01 bb] [02] [0e] "www.google.com"。
+    fn build_vmess_handshake_port_first(option: u8, security: u8) -> Vec<u8> {
+        let key = vmess_user_key(TEST_UUID).unwrap();
+        let timestamp = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_secs() as i64;
+        let mut auth_plain = [0u8; 16];
+        auth_plain[..8].copy_from_slice(&timestamp.to_be_bytes());
+        let checksum = crc32(&auth_plain[..12]).to_be_bytes();
+        auth_plain[12..].copy_from_slice(&checksum);
+        let auth_key = vmess_kdf(&key, "AES Auth ID Encryption", &[]);
+        let aes = Aes128::new_from_slice(&auth_key[..16]).unwrap();
+        let mut auth_block = GenericArray::clone_from_slice(&auth_plain);
+        aes.encrypt_block(&mut auth_block);
+        let auth_id = auth_block.to_vec();
+
+        let request_nonce = [9u8; 16];
+        let request_key = [7u8; 16];
+        let connection_nonce = [1u8, 2, 3, 4, 5, 6, 7, 8];
+
+        let mut header = Vec::new();
+        header.push(VMESS_VERSION);
+        header.extend_from_slice(&request_nonce);
+        header.extend_from_slice(&request_key);
+        header.push(0x42);
+        header.push(option);
+        header.push(security);
+        header.push(0);
+        header.push(VMESS_CMD_TCP);
+        // Xray/sing-vmess: PortThenAddress —— 端口(2) + atyp(2=域名) + len + 域名
+        header.extend_from_slice(&443u16.to_be_bytes());
+        header.push(2);
+        let domain = b"www.google.com";
+        header.push(domain.len() as u8);
+        header.extend_from_slice(domain);
+        header.extend_from_slice(&fnv1a32(&header).to_be_bytes());
+
+        let len_key = vmess_kdf(
+            &key,
+            "VMess Header AEAD Key_Length",
+            &[&auth_id, &connection_nonce],
+        );
+        let len_nonce = vmess_kdf(
+            &key,
+            "VMess Header AEAD Nonce_Length",
+            &[&auth_id, &connection_nonce],
+        );
+        let encrypted_len = aes_gcm_encrypt(
+            &len_key[..16],
+            &len_nonce[..12],
+            &(header.len() as u16).to_be_bytes(),
+            &auth_id,
+        )
+        .unwrap();
+        let header_key = vmess_kdf(&key, "VMess Header AEAD Key", &[&auth_id, &connection_nonce]);
+        let header_nonce = vmess_kdf(
+            &key,
+            "VMess Header AEAD Nonce",
+            &[&auth_id, &connection_nonce],
+        );
+        let encrypted_header =
+            aes_gcm_encrypt(&header_key[..16], &header_nonce[..12], &header, &auth_id).unwrap();
+
+        let mut out = auth_id;
+        out.extend_from_slice(&encrypted_len);
+        out.extend_from_slice(&connection_nonce);
+        out.extend_from_slice(&encrypted_header);
+        out
+    }
+
     /// 用独立的 cmdKey 构造握手，用于验证 CmdKey 派生正确性。
     fn build_vmess_handshake_with_key(option: u8, security: u8, key: [u8; 16]) -> Vec<u8> {
         let timestamp = SystemTime::now()
@@ -1804,6 +1943,18 @@ mod tests {
         assert_eq!(conn.option, option);
         assert_eq!(conn.security, security);
         assert!(build_vmess_response(&conn).unwrap().len() >= 38);
+    }
+
+    /// 模拟 v2rayN (Xray/sing-vmess) 发的真实握手：端口在前、域名目标。
+    /// 老代码按 addr-first 解析会误读成 187.2.14.119:30583，这里验证修复正确。
+    #[tokio::test]
+    async fn vmess_aead_handshake_port_first_domain() {
+        let option = 1u8 | 4 | 8;
+        let security = VMESS_SECURITY_AES_GCM;
+        let mut reader = VecReader::new(build_vmess_handshake_port_first(option, security));
+        let conn = parse_vmess_aead(&mut reader, TEST_UUID).await.unwrap();
+        assert_eq!(conn.host, "www.google.com");
+        assert_eq!(conn.port, 443);
     }
 
     #[tokio::test]

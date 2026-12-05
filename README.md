@@ -21,28 +21,37 @@ git push origin v0.2.0
 
 或去仓库 **Actions** 页面 → **Build Release** → **Run workflow** 手动触发。
 
-编译完成后，在 **Releases** 页面或 **Actions artifacts** 中下载对应架构的二进制：
+编译完成后，打开仓库 **Releases** 页面（[https://github.com/tserverjs/rust-python/releases](https://github.com/tserverjs/rust-python/releases)），下载对应架构的文件：
 
-| 文件名 | 适用 |
-|--------|------|
-| `web-x86_64-unknown-linux-gnu` | Linux 64位（面板常用） |
-| `web-aarch64-unknown-linux-gnu` | Linux ARM64 |
-| `web-x86_64-pc-windows-gnu.exe` | Windows |
-| `web-x86_64-apple-darwin` | macOS Intel |
-| `web-aarch64-apple-darwin` | macOS Apple Silicon |
+| zip 文件名 | 适用 |
+|-----------|------|
+| `web-x86_64-unknown-linux-gnu.zip` | Linux 64位（面板常用） |
+| `web-aarch64-unknown-linux-gnu.zip` | Linux ARM64 |
+
+> **重要**：请从 **Releases** 下载，不要从 Actions artifacts 下载。Actions artifacts 需要 GitHub 登录才能下载，未登录时下载到的是错误页面（保存成 `.zip` 后解压会报"数据无效"错误）。Releases 是公开的，无需登录。
+
+每个 zip 包含完整部署包，解压后直接是面板所需的文件：
+
+```
+├── web          # Rust 二进制（已编译）
+├── main.py      # Python 启动脚本
+├── index.html   # 伪装页面
+└── README.md
+```
 
 ### 第 2 步：上传到面板
 
-在 Pterodactyl 面板的 **File Manager** 中，将以下文件上传到 `/home/container/`：
+把 zip 解压后，将里面的全部文件上传到 Pterodactyl 面板 **File Manager** 的 `/home/container/`：
 
 ```
 /home/container/
-├── web          # 下载的二进制（重命名为 web，去掉后缀）
-├── main.py      # Python 启动脚本
-└── index.html   # 伪装页面（可选）
+├── web
+├── main.py
+├── index.html   # 可选
+└── README.md    # 可选
 ```
 
-> **注意**：下载的文件名类似 `web-x86_64-unknown-linux-gnu`，上传后需重命名为 `web`。
+> 如果只下载了单独的二进制 `web-x86_64-unknown-linux-gnu`，上传后需重命名为 `web`（去掉后缀）。推荐直接下载 zip 部署包，文件名已经是正确的。
 
 ### 第 3 步：配置环境变量
 
@@ -50,11 +59,11 @@ git push origin v0.2.0
 
 | 变量 | 默认值 | 说明 |
 |------|--------|------|
-| `UUID` | `d342d11e-d424-4583-b36e-524ab1f0afa4` | 节点 UUID / 密码 |
+| `UUID` | `8e085da7-1524-4fbd-8675-8a80aafcddbd` | 节点 UUID / 密码 |
 | `SERVER_PORT` | `3000` | 面板分配的端口 |
-| `SUB_PATH` | `sub` | 订阅路径 |
+| `SUB_PATH` | `hello-word` | 订阅路径 |
 | `WSPATH` | UUID 前 8 位 | WebSocket 路径 |
-| `NAME` | `rust-ws` | 节点名称前缀 |
+| `NAME` | `rust` | 节点名称前缀 |
 | `DOMAIN` | （空） | 域名，留空自动探测公网 IP |
 | `DEBUG` | `false` | 调试日志 |
 

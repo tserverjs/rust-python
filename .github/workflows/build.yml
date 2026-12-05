@@ -6,6 +6,9 @@ on:
       - "v*"
   workflow_dispatch:
 
+permissions:
+  contents: write
+
 jobs:
   build:
     name: Build ${{ matrix.target }}
@@ -39,14 +42,64 @@ jobs:
           CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER: aarch64-linux-gnu-gcc
         run: cargo build --release --target ${{ matrix.target }}
 
-      - name: Rename binary
+      - name: Package
+        env:
+          TARGET: ${{ matrix.target }}
+          ASSET: ${{ matrix.asset }}
         run: |
-          cd rust-core/target/${{ matrix.target }}/release
-          cp web ${{ matrix.asset }}
+          set -euo pipefail
+          stage="stage-${TARGET}"
+          mkdir -p "$stage"
+          cp "rust-core/target/${TARGET}/release/web" "$stage/web"
+          cp main.py index.html README.md "$stage/"
+          # 单独的二进制文件，供只需要 web 的用户直接下载
+          cp "$stage/web" "${ASSET}"
+          # 完整部署包 zip：解压后直接是 /home/container/ 的内容
+          (cd "$stage" && zip -9 -r "../${ASSET}.zip" .)
 
       - name: Upload artifact
         uses: actions/upload-artifact@v4
         with:
           name: ${{ matrix.asset }}
-          path: rust-core/target/${{ matrix.target }}/release/${{ matrix.asset }}
+          path: |
+            ${{ matrix.asset }}
+            ${{ matrix.asset }}.zip
           retention-days: 30
+
+  release:
+    name: Publish Release
+    needs: build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+
+      - name: Determine tag
+        id: meta
+        env:
+          REF: ${{ github.ref }}
+          REF_NAME: ${{ github.ref_name }}
+        run: |
+          if [[ "${REF}" == refs/tags/* ]]; then
+            echo "tag=${REF_NAME}" >> "$GITHUB_OUTPUT"
+          else
+            echo "tag=latest" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Publish
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ steps.meta.outputs.tag }}
+          SHA: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          mapfile -t files < <(find dist -type f | sort)
+          echo "Publishing: ${files[@]}"
+          if gh release view "${TAG}" >/dev/null 2>&1; then
+            gh release upload "${TAG}" "${files[@]}" --clobber
+          else
+            gh release create "${TAG}" "${files[@]}" \
+              --title "${TAG}" \
+              --notes "Automated build from ${SHA}"
+          fi

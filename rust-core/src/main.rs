@@ -1456,17 +1456,23 @@ fn build_vmess_response(conn: &VmessConnection) -> Option<Vec<u8>> {
 
 // ==================== TCP 转发 ====================
 
-async fn relay_tcp(ws: WebSocket, host: String, port: u16, rest_data: &[u8]) {
+async fn relay_tcp(
+    ws: WebSocket,
+    host: String,
+    port: u16,
+    rest_data: &[u8],
+    proto: &str,
+) {
     if is_blocked_domain(&host) {
-        println!("DEBUG - Blocked domain: {}", host);
+        println!("DEBUG - [{}] Blocked domain: {}", proto, host);
         let _ = ws.close().await;
         return;
     }
 
     let resolved = resolve_host(&host).await;
     println!(
-        "DEBUG - Connecting {} -> {}:{} ",
-        host, resolved, port
+        "DEBUG - [{}] connecting {} -> {}:{}",
+        proto, host, resolved, port
     );
     let mut tcp = match timeout(
         Duration::from_secs(5),
@@ -1476,12 +1482,18 @@ async fn relay_tcp(ws: WebSocket, host: String, port: u16, rest_data: &[u8]) {
     {
         Ok(Ok(s)) => s,
         Ok(Err(e)) => {
-            println!("DEBUG - TCP connect failed: {}:{} err={}", host, port, e);
+            println!(
+                "DEBUG - [{}] TCP connect failed: {}:{} err={}",
+                proto, host, port, e
+            );
             let _ = ws.close().await;
             return;
         }
         Err(_) => {
-            println!("DEBUG - TCP connect timeout: {}:{}", host, port);
+            println!(
+                "DEBUG - [{}] TCP connect timeout: {}:{}",
+                proto, host, port
+            );
             let _ = ws.close().await;
             return;
         }
@@ -1492,7 +1504,10 @@ async fn relay_tcp(ws: WebSocket, host: String, port: u16, rest_data: &[u8]) {
     // 透传首包剩余数据（如 TLS Client Hello）
     if !rest_data.is_empty() {
         if let Err(e) = tcp.write_all(rest_data).await {
-            println!("DEBUG - Write initial rest_data failed: {}", e);
+            println!(
+                "DEBUG - [{}] Write initial rest_data failed: {}",
+                proto, e
+            );
             let _ = ws.close().await;
             return;
         }
@@ -1562,7 +1577,7 @@ async fn relay_tcp(ws: WebSocket, host: String, port: u16, rest_data: &[u8]) {
     // 两个方向并行跑；TCP 回包通过 mpsc 通道送给 WS sender
     let _ = tokio::join!(forward, tcp_to_ws, reply);
 
-    // 连接结束（reply 持有 sender，此时已 drop）
+    println!("DEBUG - [{}] relay done, host={}", proto, host);
 }
 
 /// Shadowsocks AEAD 转发：WebSocket 里的分块先解密再写目标 TCP，
@@ -1822,7 +1837,7 @@ async fn handle_socket(socket: WebSocket, state: Arc<AppState>) {
                 let rest = buf[consumed..].to_vec();
                 println!("DEBUG - VLESS auth OK, target={}:{}", host, port);
                 let ws = sender.reunite(receiver).unwrap();
-                relay_tcp(ws, host, port, &rest).await;
+                relay_tcp(ws, host, port, &rest, "VLESS").await;
                 return;
             }
         }
@@ -1835,7 +1850,7 @@ async fn handle_socket(socket: WebSocket, state: Arc<AppState>) {
                 let rest = buf[consumed..].to_vec();
                 println!("DEBUG - Trojan auth OK, target={}:{}", host, port);
                 let ws = sender.reunite(receiver).unwrap();
-                relay_tcp(ws, host, port, &rest).await;
+                relay_tcp(ws, host, port, &rest, "Trojan").await;
                 return;
             }
         }
@@ -1846,7 +1861,7 @@ async fn handle_socket(socket: WebSocket, state: Arc<AppState>) {
                 let rest = buf[consumed..].to_vec();
                 println!("DEBUG - SS target={}:{}", host, port);
                 let ws = sender.reunite(receiver).unwrap();
-                relay_tcp(ws, host, port, &rest).await;
+                relay_tcp(ws, host, port, &rest, "SS-plain").await;
                 return;
             }
         }

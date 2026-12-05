@@ -407,7 +407,87 @@ fn parse_socks5_request(data: &[u8]) -> Option<(String, u16, usize)> {
     Some((host, port, offset))
 }
 
-// VLESS: ver(0) + uuid(16) + addons_len(1) + addons + cmd(1) + socks5_addr
+// Xray VLESS 地址类型：1=IPv4, 2=域名, 3=IPv6（与 SOCKS5 的 1/3/4 不同）
+fn parse_vless_host(data: &[u8], offset: &mut usize) -> Option<String> {
+    if *offset >= data.len() {
+        return None;
+    }
+    let atyp = data[*offset];
+    *offset += 1;
+    match atyp {
+        1 => {
+            if *offset + 4 > data.len() {
+                return None;
+            }
+            let ip = format!(
+                "{}.{}.{}.{}",
+                data[*offset],
+                data[*offset + 1],
+                data[*offset + 2],
+                data[*offset + 3]
+            );
+            *offset += 4;
+            Some(ip)
+        }
+        2 => {
+            if *offset >= data.len() {
+                return None;
+            }
+            let len = data[*offset] as usize;
+            *offset += 1;
+            if *offset + len > data.len() {
+                return None;
+            }
+            let domain = String::from_utf8_lossy(&data[*offset..*offset + len]).to_string();
+            *offset += len;
+            Some(domain)
+        }
+        3 => {
+            if *offset + 16 > data.len() {
+                return None;
+            }
+            let mut ip = String::new();
+            for i in 0..8 {
+                if i > 0 {
+                    ip.push(':');
+                }
+                ip.push_str(&format!(
+                    "{:02x}{:02x}",
+                    data[*offset + i * 2],
+                    data[*offset + i * 2 + 1]
+                ));
+            }
+            *offset += 16;
+            Some(ip)
+        }
+        _ => None,
+    }
+}
+
+/// Xray/sing-vless：`protocol.PortThenAddress()` —— 端口在前、地址在后。
+/// 返回 (host, port, 已消费字节数)。
+fn parse_vless_port_then_addr(data: &[u8]) -> Option<(String, u16, usize)> {
+    if data.len() < 3 {
+        return None;
+    }
+    let port = u16::from_be_bytes([data[0], data[1]]);
+    let mut offset = 2usize;
+    let host = parse_vless_host(data, &mut offset)?;
+    Some((host, port, offset))
+}
+
+/// 兼容旧版 v2ray-core 的 addr-first 布局。
+fn parse_vless_addr_then_port(data: &[u8]) -> Option<(String, u16, usize)> {
+    let mut offset = 0usize;
+    let host = parse_vless_host(data, &mut offset)?;
+    if offset + 2 > data.len() {
+        return None;
+    }
+    let port = u16::from_be_bytes([data[offset], data[offset + 1]]);
+    Some((host, port, offset + 2))
+}
+
+// VLESS: ver(0) + uuid(16) + addons_len(1) + addons + cmd(1) + addr/port
 fn parse_vless_request(data: &[u8], uuid: &str) -> Option<(String, u16, usize)> {
     if data.len() < 19 || data[0] != 0 {
         return None;
@@ -428,12 +508,29 @@ fn parse_vless_request(data: &[u8], uuid: &str) -> Option<(String, u16, usize)> 
         // 仅支持 cmd=1 (TCP)
         return None;
     }
-    let socks5_offset = cmd_offset + 1;
-    if socks5_offset >= data.len() {
+    let addr_offset = cmd_offset + 1;
+    if addr_offset >= data.len() {
         return None;
     }
-    parse_socks5_request(&data[socks5_offset..])
-        .map(|(host, port, consumed)| (host, port, socks5_offset + consumed))
+    let target = &data[addr_offset..];
+
+    // Xray/v2rayN 用 port-first；其余客户端可能是 addr-first。
+    // 优先 port-first，并校验解析结果确实是合法地址类型。
+    if let Some((host, port, consumed)) = parse_vless_port_then_addr(target) {
+        println!(
+            "DEBUG - VLESS target layout=port-first, {}:{}",
+            host, port
+        );
+        return Some((host, port, addr_offset + consumed));
+    }
+    if let Some((host, port, consumed)) = parse_vless_addr_then_port(target) {
+        println!(
+            "DEBUG - VLESS target layout=addr-first, {}:{}",
+            host, port
+        );
+        return Some((host, port, addr_offset + consumed));
+    }
+    None
 }
 
 // Trojan WS: sha224(uuid)(56 hex) + \r\n + cmd(1) + socks5_addr
@@ -2259,5 +2356,45 @@ mod tests {
             crypto.read_chunk(&mut reader).await.unwrap(),
             b"world".to_vec()
         );
+    }
+
+    fn build_vless_request(port_first: bool) -> Vec<u8> {
+        let mut out = vec![0u8];
+        out.extend_from_slice(&uuid::Uuid::parse_str(TEST_UUID).unwrap().as_bytes().to_vec());
+        out.push(0); // addons_len
+        out.push(1); // cmd = TCP
+        let domain = b"www.google.com";
+        if port_first {
+            // Xray: port(2 BE) + atyp(2=域名) + len + 域名
+            out.extend_from_slice(&443u16.to_be_bytes());
+            out.push(2);
+            out.push(domain.len() as u8);
+            out.extend_from_slice(domain);
+        } else {
+            // 兼容老布局: atyp(2) + len + 域名 + port(2 BE)
+            out.push(2);
+            out.push(domain.len() as u8);
+            out.extend_from_slice(domain);
+            out.extend_from_slice(&443u16.to_be_bytes());
+        }
+        out
+    }
+
+    #[test]
+    fn vless_target_port_first_xray() {
+        let data = build_vless_request(true);
+        let (host, port, consumed) = parse_vless_request(&data, TEST_UUID).unwrap();
+        assert_eq!(host, "www.google.com");
+        assert_eq!(port, 443);
+        assert_eq!(consumed, data.len());
+    }
+
+    #[test]
+    fn vless_target_addr_first_compatible() {
+        let data = build_vless_request(false);
+        let (host, port, consumed) = parse_vless_request(&data, TEST_UUID).unwrap();
+        assert_eq!(host, "www.google.com");
+        assert_eq!(port, 443);
+        assert_eq!(consumed, data.len());
     }
 }
